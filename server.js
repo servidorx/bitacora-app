@@ -19,6 +19,44 @@ function normalizePhone(p) {
   return String(p || '').replace(/[^\d]/g, '');
 }
 
+// ---------- límite de intentos de login ----------
+// En memoria, por email — alcanza para un solo proceso (que es lo que hay en
+// el plan gratis de Render). Si en algún momento corren varias instancias,
+// esto habría que pasarlo a la base como las sesiones.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 8;
+const loginAttempts = new Map(); // email -> { count, firstAt }
+
+function isLoginLocked(email) {
+  const entry = loginAttempts.get(email);
+  if (!entry) return false;
+  if (Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginAttempts.delete(email);
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_ATTEMPTS;
+}
+
+function registerFailedLogin(email) {
+  const entry = loginAttempts.get(email);
+  if (!entry || Date.now() - entry.firstAt > LOGIN_WINDOW_MS) {
+    loginAttempts.set(email, { count: 1, firstAt: Date.now() });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function clearLoginAttempts(email) {
+  loginAttempts.delete(email);
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [email, entry] of loginAttempts) {
+    if (now - entry.firstAt > LOGIN_WINDOW_MS) loginAttempts.delete(email);
+  }
+}, 60 * 60 * 1000).unref();
+
 async function handleIncomingWhatsapp(item) {
   const message = item.message || {};
   const conversation = item.conversation || {};
@@ -166,10 +204,11 @@ async function start() {
   app.post('/api/signup', async (req, res, next) => {
     try {
       const { email, password, display_name, household_name, household_type } = req.body || {};
-      if (!email || !password || !display_name) {
+      const normEmail = (email || '').trim().toLowerCase();
+      if (!normEmail || !password || !display_name) {
         return res.status(400).json({ error: 'Faltan datos (email, password, display_name)' });
       }
-      const exists = await db.get('SELECT id FROM users WHERE email = ?', [email]);
+      const exists = await db.get('SELECT id FROM users WHERE email = ?', [normEmail]);
       if (exists) return res.status(409).json({ error: 'Ya existe una cuenta con ese email' });
 
       const now = new Date().toISOString();
@@ -178,7 +217,7 @@ async function start() {
       const userId = (
         await db.run(
           'INSERT INTO users (email, password_hash, display_name, initial, created_at) VALUES (?, ?, ?, ?, ?)',
-          [email, hash, display_name, initial, now]
+          [normEmail, hash, display_name, initial, now]
         )
       ).lastInsertRowid;
 
@@ -218,6 +257,13 @@ async function start() {
         req.session.userId,
       ]);
       if (!already) {
+        // Sale de cualquier otro hogar en el que estuviera (el que se crea
+        // solo al registrarse) para que quede en uno solo — si no, qué hogar
+        // le mostramos después queda ambiguo.
+        await db.run('DELETE FROM household_members WHERE user_id = ? AND household_id != ?', [
+          req.session.userId,
+          hh.id,
+        ]);
         await db.run('INSERT INTO household_members (household_id, user_id) VALUES (?, ?)', [hh.id, req.session.userId]);
       }
       res.json({ ok: true, household: hh.name });
@@ -229,10 +275,16 @@ async function start() {
   app.post('/api/login', async (req, res, next) => {
     try {
       const { email, password } = req.body || {};
-      const user = await db.get('SELECT * FROM users WHERE email = ?', [email || '']);
+      const normEmail = (email || '').trim().toLowerCase();
+      if (isLoginLocked(normEmail)) {
+        return res.status(429).json({ error: 'Demasiados intentos. Probá de nuevo en unos minutos.' });
+      }
+      const user = await db.get('SELECT * FROM users WHERE email = ?', [normEmail]);
       if (!user || !bcrypt.compareSync(password || '', user.password_hash)) {
+        registerFailedLogin(normEmail);
         return res.status(401).json({ error: 'Email o contraseña incorrectos' });
       }
+      clearLoginAttempts(normEmail);
       req.session.userId = user.id;
       res.json({ ok: true });
     } catch (err) {

@@ -80,14 +80,24 @@ dejé afuera de este primer corte:
   guardan en la base con `connect-pg-simple`.
 - ~~**Cookies seguras.**~~ Resuelto: `cookie.secure` se activa solo
   cuando corre con Postgres (o sea, en producción).
-- **Invitar a la pareja de verdad.** El código de invitación ya existe
-  en la base (`invite_code`) y hay un endpoint (`/api/join`) para
-  usarlo, pero todavía no hay una pantalla para cargarlo — hoy solo se
-  puede probar con `curl` o la consola del navegador.
-- **Recuperar contraseña, verificar el email, limitar intentos de
-  login.** Nada de esto existe todavía.
-- **Política de privacidad y términos de uso.** Importante antes de que
-  entren clientes reales, como ya hablamos.
+- ~~**Invitar a la pareja de verdad.**~~ Resuelto: ahora hay un botón
+  "Unirme con un código" en el panel (abajo del todo de la tarjeta
+  principal, si tu hogar todavía es individual). Al unirte, salís
+  automáticamente de tu hogar propio anterior para no quedar en dos a
+  la vez.
+- ~~**Limitar intentos de login.**~~ Resuelto: 8 intentos fallidos por
+  email cada 15 minutos, después hay que esperar. Es en memoria del
+  proceso (alcanza para una sola instancia, que es lo que hay en el
+  plan gratis de Render).
+- ~~**Política de privacidad y términos de uso.**~~ Primer borrador
+  listo en `/legal.html`, enlazado desde la pantalla de login. **Importante:** tiene un email de contacto de ejemplo
+  (`TU-EMAIL-DE-CONTACTO@ejemplo.com`) — hay que cambiarlo por uno real
+  antes de mostrárselo a nadie. No lo revisó un abogado, es un punto de
+  partida honesto, no asesoramiento legal.
+- **Recuperar contraseña y verificar el email.** Todavía no existen —
+  las dos necesitan poder mandar emails de verdad (un proveedor tipo
+  Resend, Postmark o SendGrid), que es una cuenta nueva que hay que
+  crear y decidir, parecido a como hicimos con Kapso para WhatsApp.
 
 Nada de esto cambia el diseño ni la estructura de datos — son capas que
 se agregan arriba de lo que ya está funcionando acá.
