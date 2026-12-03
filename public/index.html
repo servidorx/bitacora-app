@@ -8,11 +8,12 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
+<script src="/icons.js"></script>
 </head>
 <body>
   <div class="wrap">
     <header class="top">
-      <div class="brand"><span class="mark">🧭</span>Bitácora<span class="tag">Para dos</span></div>
+      <div class="brand"><span class="mark" id="brand-mark"></span>Bitácora<span class="tag">Para dos</span></div>
     </header>
 
     <div class="card authcard">
@@ -51,6 +52,7 @@
   </div>
 
   <script>
+    document.getElementById('brand-mark').innerHTML = icon('compass', 22);
     const err = document.getElementById('err');
     const tabLogin = document.getElementById('tab-login');
     const tabSignup = document.getElementById('tab-signup');

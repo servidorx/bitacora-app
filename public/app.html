@@ -8,11 +8,12 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600;0,9..144,700&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
+<script src="/icons.js"></script>
 </head>
 <body>
   <div class="wrap">
     <header class="top">
-      <div class="brand"><span class="mark">🧭</span>Bitácora<span class="tag" id="hh-type">—</span></div>
+      <div class="brand"><span class="mark" id="brand-mark"></span>Bitácora<span class="tag" id="hh-type">—</span></div>
       <div style="display:flex; align-items:center; gap:0.6rem;">
         <span class="note" id="invite-note" style="margin:0;"></span>
         <button class="btn ghost" id="btn-logout" style="width:auto; padding:0.45rem 0.9rem; font-size:0.78rem;">Salir</button>
@@ -23,6 +24,7 @@
   </div>
 
   <script>
+    document.getElementById('brand-mark').innerHTML = icon('compass', 22);
     function money(n) {
       const v = Math.round(n);
       return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-AR');
@@ -70,7 +72,7 @@
 
         <section class="grid2">
           <div class="card">
-            <div class="card-head"><h2>💳 Cuentas</h2><span class="sub">Saldos actuales</span></div>
+            <div class="card-head"><h2>${icon('wallet',17)} Cuentas</h2><span class="sub">Saldos actuales</span></div>
             ${dash.accounts
               .map(
                 (a) => `
@@ -84,7 +86,7 @@
           </div>
 
           <div class="card">
-            <div class="card-head"><h2>📊 Cash flow</h2><span class="sub">Acumulado del mes</span></div>
+            <div class="card-head"><h2>${icon('bar-chart-3',17)} Cash flow</h2><span class="sub">Acumulado del mes</span></div>
             <div class="cf-grid">
               <div class="cf-tile"><span class="n mono">${money(dash.cashflow.ingresos)}</span><span class="l">ingresos</span></div>
               <div class="cf-tile"><span class="n mono">${money(dash.cashflow.gastos)}</span><span class="l">gastos</span></div>
@@ -96,7 +98,7 @@
         <section class="grid2">
           <div class="card">
             <div class="card-head">
-              <h2>🧾 Movimientos</h2>
+              <h2>${icon('receipt',17)} Movimientos</h2>
               <div style="display:flex; align-items:center; gap:0.6rem;">
                 <span class="sub">Más reciente primero</span>
                 <button type="button" class="iconbtn" id="btn-toggle-addmov" title="Agregar movimiento">+</button>
@@ -159,7 +161,7 @@
           </div>
 
           <div class="card">
-            <div class="card-head"><h2>🗂️ Categorías</h2><span class="sub">Gastos del mes</span></div>
+            <div class="card-head"><h2>${icon('folder-open',17)} Categorías</h2><span class="sub">Gastos del mes</span></div>
             ${(() => {
               const max = Math.max(1, ...dash.categorias.map((c) => c.total));
               return (
@@ -179,7 +181,7 @@
         </section>
 
         <section class="card full">
-          <div class="card-head"><h2>💳 Tarjetas de crédito</h2><span class="sub">Cierre y vencimiento</span></div>
+          <div class="card-head"><h2>${icon('credit-card',17)} Tarjetas de crédito</h2><span class="sub">Cierre y vencimiento</span></div>
           <div class="card-grid">
             ${dash.cards
               .map(
@@ -198,7 +200,7 @@
 
         <section class="grid2">
           <div class="card">
-            <div class="card-head"><h2>📅 Reuniones</h2><span class="sub">Próximas</span></div>
+            <div class="card-head"><h2>${icon('calendar',17)} Reuniones</h2><span class="sub">Próximas</span></div>
             ${dash.meetings
               .map((m) => {
                 const d = new Date(m.when_at);
@@ -212,7 +214,7 @@
           </div>
 
           <div class="card">
-            <div class="card-head"><h2>🔔 Recordatorios</h2><span class="sub">Tocá para marcar hecho</span></div>
+            <div class="card-head"><h2>${icon('bell',17)} Recordatorios</h2><span class="sub">Tocá para marcar hecho</span></div>
             ${dash.reminders
               .map(
                 (r) => `
@@ -230,13 +232,13 @@
       const wspBox = document.getElementById('wsp-box');
       function renderWspBox() {
         if (!me.user.wsp_configured) {
-          wspBox.innerHTML = `<div class="note" style="margin-top:0;">📱 La carga por WhatsApp todavía no está activada para este panel.</div>`;
+          wspBox.innerHTML = `<div class="note" style="margin-top:0;">${icon('smartphone',15)} La carga por WhatsApp todavía no está activada para este panel.</div>`;
           return;
         }
         if (me.user.phone) {
           wspBox.innerHTML = `
             <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
-              <span class="sub" style="margin:0;">📱 WhatsApp vinculado — escribile al bot para cargar movimientos.</span>
+              <span class="sub" style="margin:0;">${icon('smartphone',15)} WhatsApp vinculado — escribile al bot para cargar movimientos.</span>
               <button type="button" class="btn ghost" id="btn-wsp-unlink" style="width:auto; padding:0.4rem 0.8rem; font-size:0.76rem;">Desvincular</button>
             </div>`;
           document.getElementById('btn-wsp-unlink').addEventListener('click', async () => {
@@ -249,7 +251,7 @@
             : 'Generá un código y mandáselo por WhatsApp al bot para vincular tu número.';
           wspBox.innerHTML = `
             <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
-              <span class="sub" style="margin:0;">📱 ${codeLine}</span>
+              <span class="sub" style="margin:0;">${icon('smartphone',15)} ${codeLine}</span>
               <button type="button" class="btn ghost" id="btn-wsp-gen" style="width:auto; padding:0.4rem 0.8rem; font-size:0.76rem;">${me.user.wsp_link_code ? 'Nuevo código' : 'Generar código'}</button>
             </div>`;
           document.getElementById('btn-wsp-gen').addEventListener('click', async () => {
@@ -267,7 +269,7 @@
       if (joinBox) {
         joinBox.innerHTML = `
           <div id="join-collapsed" style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
-            <span class="sub" style="margin:0;">🤝 ¿Te invitaron a un hogar compartido?</span>
+            <span class="sub" style="margin:0;">${icon('users',15)} ¿Te invitaron a un hogar compartido?</span>
             <button type="button" class="btn ghost" id="btn-join-toggle" style="width:auto; padding:0.4rem 0.8rem; font-size:0.76rem;">Unirme con un código</button>
           </div>
           <form id="form-join" hidden style="display:flex; gap:0.6rem; align-items:flex-end; flex-wrap:wrap; margin-top:0.6rem;">
