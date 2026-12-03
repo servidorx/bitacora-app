@@ -3,12 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+  // aplica el tema guardado antes de pintar nada, para que no se vea un
+  // flash del tema equivocado al entrar
+  (function () {
+    try {
+      var t = localStorage.getItem('bitacora-theme');
+      if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+    } catch (e) {}
+  })();
+</script>
 <title>Bitácora</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
 <script src="/icons.js"></script>
+<script src="/theme.js"></script>
 </head>
 <body>
   <div class="wrap">
@@ -16,6 +27,7 @@
       <div class="brand"><span class="mark" id="brand-mark"></span>Bitácora<span class="tag" id="hh-type">—</span></div>
       <div style="display:flex; align-items:center; gap:0.6rem;">
         <span class="note" id="invite-note" style="margin:0;"></span>
+        <button type="button" class="iconbtn" id="btn-theme-toggle" title="Cambiar tema"></button>
         <button class="btn ghost" id="btn-logout" style="width:auto; padding:0.45rem 0.9rem; font-size:0.78rem;">Salir</button>
       </div>
     </header>
@@ -26,6 +38,7 @@
   <script>
     document.getElementById('brand-mark').innerHTML = icon('compass', 18);
     document.getElementById('btn-logout').innerHTML = icon('log-out', 14) + ' Salir';
+    initThemeToggleButton();
     function money(n) {
       const v = Math.round(n);
       return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-AR');

@@ -3,17 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem('bitacora-theme');
+      if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+    } catch (e) {}
+  })();
+</script>
 <title>Bitácora — Entrar</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/style.css">
 <script src="/icons.js"></script>
+<script src="/theme.js"></script>
 </head>
 <body>
   <div class="wrap">
     <header class="top">
       <div class="brand"><span class="mark" id="brand-mark"></span>Bitácora<span class="tag">Para dos</span></div>
+      <button type="button" class="iconbtn" id="btn-theme-toggle" title="Cambiar tema"></button>
     </header>
 
     <div class="card authcard">
@@ -53,6 +63,7 @@
 
   <script>
     document.getElementById('brand-mark').innerHTML = icon('compass', 18);
+    initThemeToggleButton();
     const err = document.getElementById('err');
     const tabLogin = document.getElementById('tab-login');
     const tabSignup = document.getElementById('tab-signup');
