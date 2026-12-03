@@ -62,14 +62,25 @@ async function phonesForNotify(householdId, ownerUserId) {
 
 async function notifyHousehold(householdId, ownerUserId, text) {
   const phones = await phonesForNotify(householdId, ownerUserId);
+  if (phones.length === 0) {
+    console.warn('[recordatorios] nadie con WhatsApp vinculado para avisar (hogar', householdId, '):', text);
+    return { attempted: 0, ok: 0 };
+  }
+  let ok = 0;
   for (const phone of phones) {
     try {
-      await wsp.sendText(phone, text);
+      const success = await wsp.sendText(phone, text);
+      if (success) {
+        ok += 1;
+        console.log('[recordatorios] avisado por WhatsApp a', phone);
+      } else {
+        console.error('[recordatorios] Kapso no confirmó el envío a', phone, '— revisá si ' + phone + ' le escribió al bot en las últimas 24hs (fuera de esa ventana, WhatsApp exige una plantilla aprobada para que el bot escriba primero).');
+      }
     } catch (err) {
       console.error('[recordatorios] no se pudo avisar a', phone, err.message);
     }
   }
-  return phones.length;
+  return { attempted: phones.length, ok };
 }
 
 // Revisa reuniones y recordatorios con aviso por WhatsApp configurado y, a
@@ -96,6 +107,7 @@ async function checkReminders() {
     }
     const fireAt = target.getTime() - Number(r.remind_offset_minutes) * 60000;
     if (now < fireAt) continue;
+    console.log(`[recordatorios] recordatorio #${r.id} venció su aviso, notificando…`);
     await notifyHousehold(r.household_id, r.owner_user_id, `🔔 Recordatorio: ${r.text} (vence ${formatWhenAR(target)})`);
     await db.run('UPDATE reminders SET notified = 1 WHERE id = ?', [r.id]);
     sent += 1;
@@ -112,12 +124,14 @@ async function checkReminders() {
     }
     const fireAt = target.getTime() - Number(m.remind_offset_minutes) * 60000;
     if (now < fireAt) continue;
+    console.log(`[recordatorios] reunión #${m.id} venció su aviso, notificando…`);
     const suffix = m.notes ? ` (${m.notes})` : '';
     await notifyHousehold(m.household_id, m.owner_user_id, `🔔 ${m.title} — ${formatWhenAR(target)}${suffix}`);
     await db.run('UPDATE meetings SET notified = 1 WHERE id = ?', [m.id]);
     sent += 1;
   }
 
+  if (sent > 0) console.log(`[recordatorios] chequeo terminado: ${sent} aviso(s) procesado(s).`);
   return { sent };
 }
 
