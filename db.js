@@ -179,6 +179,11 @@ if (usingPostgres) {
     return sql.replace(/\?/g, () => `$${++i}`);
   }
 
+  // household_members es la única tabla sin columna "id" (su clave primaria
+  // es compuesta): el run() de abajo agrega "RETURNING id" a todo INSERT para
+  // poder devolver lastInsertRowid, así que esta tabla queda afuera de esa regla.
+  const NO_ID_TABLES = ['household_members'];
+
   impl = {
     async init() {
       await pool.query(SCHEMA_POSTGRES);
@@ -198,7 +203,8 @@ if (usingPostgres) {
     async run(sql, params = []) {
       let finalSql = sql.trim().replace(/;\s*$/, '');
       const isInsert = /^INSERT/i.test(finalSql);
-      if (isInsert && !/RETURNING/i.test(finalSql)) finalSql += ' RETURNING id';
+      const targetsNoIdTable = NO_ID_TABLES.some((t) => new RegExp(`INTO\\s+${t}\\b`, 'i').test(finalSql));
+      if (isInsert && !targetsNoIdTable && !/RETURNING/i.test(finalSql)) finalSql += ' RETURNING id';
       const r = await pool.query(toPgSql(finalSql), params);
       return { lastInsertRowid: r.rows[0] ? r.rows[0].id : undefined, changes: r.rowCount };
     },

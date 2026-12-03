@@ -138,6 +138,30 @@ async function start() {
   );
   app.use(express.static(path.join(__dirname, 'public')));
 
+  // Ruta temporal: repara datos que quedaron a medio cargar por un bug ya
+  // arreglado en db.js (el INSERT a household_members fallaba). Protegida con
+  // el mismo SESSION_SECRET que ya está en Render — se saca en el próximo
+  // commit apenas confirmemos que la reparación anduvo.
+  app.post('/api/_maintenance/reset-db', async (req, res, next) => {
+    try {
+      if (!process.env.SESSION_SECRET || req.get('X-Admin-Token') !== process.env.SESSION_SECRET) {
+        return res.status(401).json({ error: 'no autorizado' });
+      }
+      await db.run('DELETE FROM transactions');
+      await db.run('DELETE FROM reminders');
+      await db.run('DELETE FROM meetings');
+      await db.run('DELETE FROM cards');
+      await db.run('DELETE FROM accounts');
+      await db.run('DELETE FROM household_members');
+      await db.run('DELETE FROM households');
+      await db.run('DELETE FROM users');
+      await db.seedIfEmpty();
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   function requireAuth(req, res, next) {
     if (!req.session.userId) return res.status(401).json({ error: 'No autenticado' });
     next();
