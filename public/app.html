@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitácora</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,600;0,9..144,700&family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand"><span class="mark">🧭</span>Bitácora<span class="tag" id="hh-type">—</span></div>
+      <div style="display:flex; align-items:center; gap:0.6rem;">
+        <span class="note" id="invite-note" style="margin:0;"></span>
+        <button class="btn ghost" id="btn-logout" style="width:auto; padding:0.45rem 0.9rem; font-size:0.78rem;">Salir</button>
+      </div>
+    </header>
+
+    <div id="root">Cargando…</div>
+  </div>
+
+  <script>
+    function money(n) {
+      const v = Math.round(n);
+      return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-AR');
+    }
+    const PERSON_COLORS = [
+      { bg: 'var(--p-a-soft)', fg: 'var(--p-a)' },
+      { bg: 'var(--p-b-soft)', fg: 'var(--p-b)' },
+    ];
+    let memberOrder = [];
+    function who(member, ownerId) {
+      if (!ownerId) return '<span class="who sh">C</span>';
+      if (!member) return '';
+      const idx = memberOrder.indexOf(ownerId);
+      const c = PERSON_COLORS[idx === -1 ? 0 : idx % PERSON_COLORS.length];
+      return `<span class="who" style="background:${c.bg}; color:${c.fg};">${member.initial}</span>`;
+    }
+
+    async function getJSON(url) {
+      const r = await fetch(url);
+      if (r.status === 401) { location.href = '/'; throw new Error('no auth'); }
+      return r.json();
+    }
+
+    async function load() {
+      const me = await getJSON('/api/me');
+      const dash = await getJSON('/api/dashboard');
+      const membersById = Object.fromEntries(dash.members.map((m) => [m.id, m]));
+      memberOrder = dash.members.map((m) => m.id);
+
+      document.getElementById('hh-type').textContent = dash.household.type === 'pareja' ? 'Pareja' : 'Individual';
+      if (dash.household.type !== 'pareja') {
+        document.getElementById('invite-note').innerHTML =
+          `Código para invitar a alguien: <b class="mono">${dash.household.invite_code}</b>`;
+      }
+
+      const root = document.getElementById('root');
+      root.innerHTML = `
+        <section class="hero">
+          <div class="eyebrow">Hola, ${me.user.display_name}</div>
+          <div class="num mono">${money(dash.cashflow.ingresos)}</div>
+          <div class="sub">Ingresos registrados del hogar "${dash.household.name}" este mes. Gastos: ${money(dash.cashflow.gastos)} · Balance: ${money(dash.cashflow.balance)}.</div>
+        </section>
+
+        <section class="grid2">
+          <div class="card">
+            <div class="card-head"><h2>💳 Cuentas</h2><span class="sub">Saldos actuales</span></div>
+            ${dash.accounts
+              .map(
+                (a) => `
+              <div class="acc-row">
+                <div><div class="an">${who(membersById[a.owner_user_id], a.owner_user_id)}${a.name}</div><div class="as">${a.note || ''}</div></div>
+                <div class="av">${money(a.balance)}</div>
+              </div>`
+              )
+              .join('')}
+            <div class="acc-total"><div class="l">Patrimonio líquido</div><div class="v mono">${money(dash.patrimonio)}</div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>📊 Cash flow</h2><span class="sub">Acumulado del mes</span></div>
+            <div class="cf-grid">
+              <div class="cf-tile"><span class="n mono">${money(dash.cashflow.ingresos)}</span><span class="l">ingresos</span></div>
+              <div class="cf-tile"><span class="n mono">${money(dash.cashflow.gastos)}</span><span class="l">gastos</span></div>
+              <div class="cf-tile"><span class="n mono" style="color:var(--good)">${money(dash.cashflow.balance)}</span><span class="l">balance</span></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="grid2">
+          <div class="card">
+            <div class="card-head"><h2>🧾 Movimientos</h2><span class="sub">Más reciente primero</span></div>
+            ${dash.movimientos
+              .map(
+                (t) => `
+              <div class="mov-row">
+                <span class="mv-l">${who(membersById[t.owner_user_id], t.owner_user_id)}<span><span class="mv-d">${t.occurred_at.slice(5, 10)}</span>${t.description}</span></span>
+                <span class="mv-v ${t.amount > 0 ? 'pos' : ''}">${t.amount > 0 ? '+' : ''}${money(t.amount)}</span>
+              </div>`
+              )
+              .join('') || '<div class="note">Todavía no cargaste movimientos.</div>'}
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>🗂️ Categorías</h2><span class="sub">Gastos del mes</span></div>
+            ${(() => {
+              const max = Math.max(1, ...dash.categorias.map((c) => c.total));
+              return (
+                dash.categorias
+                  .map(
+                    (c) => `
+                <div class="cat-row">
+                  <span class="cn">${c.category}</span>
+                  <div class="cat-track"><div class="cat-fill" style="width:${Math.round((c.total / max) * 100)}%"></div></div>
+                  <span class="cv">${money(c.total)}</span>
+                </div>`
+                  )
+                  .join('') || '<div class="note">Sin gastos cargados todavía.</div>'
+              );
+            })()}
+          </div>
+        </section>
+
+        <section class="card full">
+          <div class="card-head"><h2>💳 Tarjetas de crédito</h2><span class="sub">Cierre y vencimiento</span></div>
+          <div class="card-grid">
+            ${dash.cards
+              .map(
+                (c) => `
+              <div class="ccard">
+                <div class="cc-name">${who(membersById[c.owner_user_id], c.owner_user_id)}${c.name}</div>
+                <div class="cc-total mono" style="color:${c.paid ? 'var(--good)' : 'var(--warn)'}">${money(c.statement_total)}</div>
+                <div class="cc-row">Cierre <b class="mono">día ${c.closing_day}</b></div>
+                <div class="cc-row">Vence <b class="mono">${c.paid ? 'pagada' : 'día ' + c.due_day}</b></div>
+                ${c.minimum_payment ? `<div class="cc-row">Mínimo <b class="mono">${money(c.minimum_payment)}</b></div>` : ''}
+              </div>`
+              )
+              .join('') || '<div class="note">Sin tarjetas cargadas.</div>'}
+          </div>
+        </section>
+
+        <section class="grid2">
+          <div class="card">
+            <div class="card-head"><h2>📅 Reuniones</h2><span class="sub">Próximas</span></div>
+            ${dash.meetings
+              .map((m) => {
+                const d = new Date(m.when_at);
+                return `
+              <div class="ag-row">
+                <div class="ag-date">${d.toLocaleDateString('es-AR', { day: '2-digit', month: 'short' })}</div>
+                <div><div class="ag-title">${who(membersById[m.owner_user_id], m.owner_user_id)} ${m.title}</div><div class="ag-meta">${d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })} · ${m.notes || ''}</div></div>
+              </div>`;
+              })
+              .join('') || '<div class="note">Sin reuniones cargadas.</div>'}
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>🔔 Recordatorios</h2><span class="sub">Tocá para marcar hecho</span></div>
+            ${dash.reminders
+              .map(
+                (r) => `
+              <div class="rem-row ${r.done ? 'done' : ''}" data-id="${r.id}">
+                <div class="rem-box"></div>
+                <div><div class="rem-text">${r.text}</div><div class="ag-meta">${who(membersById[r.owner_user_id], r.owner_user_id)} ${r.due_date || 'sin fecha'}</div></div>
+              </div>`
+              )
+              .join('') || '<div class="note">Sin recordatorios.</div>'}
+          </div>
+        </section>
+      `;
+
+      root.querySelectorAll('.rem-row').forEach((row) => {
+        row.addEventListener('click', async () => {
+          await fetch(`/api/reminders/${row.dataset.id}/toggle`, { method: 'POST' });
+          load();
+        });
+      });
+    }
+
+    document.getElementById('btn-logout').addEventListener('click', async () => {
+      await fetch('/api/logout', { method: 'POST' });
+      location.href = '/';
+    });
+
+    load().catch((e) => console.error(e));
+  </script>
+</body>
+</html>

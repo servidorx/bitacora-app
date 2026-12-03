@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitácora — Entrar</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand"><span class="mark">🧭</span>Bitácora<span class="tag">Para dos</span></div>
+    </header>
+
+    <div class="card authcard">
+      <div class="switchtab">
+        <button type="button" id="tab-login" class="active">Entrar</button>
+        <button type="button" id="tab-signup">Crear cuenta</button>
+      </div>
+
+      <div id="err" class="errmsg"></div>
+
+      <form id="form-login">
+        <div class="field"><label>Email</label><input type="email" id="li-email" required></div>
+        <div class="field"><label>Contraseña</label><input type="password" id="li-password" required></div>
+        <button class="btn" type="submit">Entrar</button>
+        <div class="hint">Demo lista para probar: <b>lu@demo.local</b> o <b>nico@demo.local</b>, contraseña <b>demo1234</b> — los dos están en el mismo hogar de ejemplo.</div>
+      </form>
+
+      <form id="form-signup" hidden>
+        <div class="field"><label>Tu nombre</label><input type="text" id="su-name" required></div>
+        <div class="field"><label>Email</label><input type="email" id="su-email" required></div>
+        <div class="field"><label>Contraseña</label><input type="password" id="su-password" required minlength="6"></div>
+        <div class="field">
+          <label>¿Vas a usarlo solo o en pareja?</label>
+          <select id="su-type">
+            <option value="individual">Solo por ahora</option>
+            <option value="pareja">En pareja (después invito a alguien)</option>
+          </select>
+        </div>
+        <button class="btn" type="submit">Crear cuenta</button>
+        <div class="hint">Esto crea un hogar nuevo y vacío. Si tu pareja ya se registró, pedile el código de invitación y entrá después a "Unirme a un hogar" dentro del panel.</div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    const err = document.getElementById('err');
+    const tabLogin = document.getElementById('tab-login');
+    const tabSignup = document.getElementById('tab-signup');
+    const formLogin = document.getElementById('form-login');
+    const formSignup = document.getElementById('form-signup');
+
+    function showTab(which) {
+      err.textContent = '';
+      const isLogin = which === 'login';
+      tabLogin.classList.toggle('active', isLogin);
+      tabSignup.classList.toggle('active', !isLogin);
+      formLogin.hidden = !isLogin;
+      formSignup.hidden = isLogin;
+    }
+    tabLogin.addEventListener('click', () => showTab('login'));
+    tabSignup.addEventListener('click', () => showTab('signup'));
+
+    async function postJSON(url, body) {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || 'Error inesperado');
+      return data;
+    }
+
+    formLogin.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      try {
+        await postJSON('/api/login', {
+          email: document.getElementById('li-email').value,
+          password: document.getElementById('li-password').value,
+        });
+        location.href = '/app.html';
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    });
+
+    formSignup.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      try {
+        await postJSON('/api/signup', {
+          display_name: document.getElementById('su-name').value,
+          email: document.getElementById('su-email').value,
+          password: document.getElementById('su-password').value,
+          household_type: document.getElementById('su-type').value,
+        });
+        location.href = '/app.html';
+      } catch (ex) {
+        err.textContent = ex.message;
+      }
+    });
+  </script>
+</body>
+</html>
