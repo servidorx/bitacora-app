@@ -79,6 +79,15 @@
       if (offsetMinutes === null || offsetMinutes === undefined) return '';
       return ` · 🔔 aviso ${offsetLabel(offsetMinutes)}`;
     }
+    function fmtInsightDate(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      const today = new Date();
+      const isToday = d.toDateString() === today.toDateString();
+      const hora = d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
+      return isToday ? `Hoy, ${hora}` : d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit' }) + `, ${hora}`;
+    }
     function fmtDue(due) {
       if (!due) return 'sin fecha';
       if (due.includes('T')) {
@@ -117,6 +126,13 @@
           <div id="wsp-box" style="margin-top:1.1rem; padding-top:1rem; border-top:1px solid var(--line);"></div>
           ${dash.household.type !== 'pareja' ? '<div id="join-box" style="margin-top:0.9rem; padding-top:0.9rem; border-top:1px solid var(--line);"></div>' : ''}
         </section>
+
+        ${dash.insight ? `
+        <section class="card full">
+          <div class="card-head"><h2>${iconBadge('sparkles','violet',15)} Pulso del hogar</h2><span class="sub">${fmtInsightDate(dash.insight.generated_at)}</span></div>
+          <p style="margin:0; color:var(--ink); line-height:1.55;">${dash.insight.text}</p>
+          ${dash.insight.alert ? `<p style="margin:0.7rem 0 0; padding-top:0.7rem; border-top:1px solid var(--line); color:var(--warn); display:flex; gap:0.5rem; align-items:flex-start;">${icon('zap',15)}<span>${dash.insight.alert}</span></p>` : ''}
+        </section>` : ''}
 
         <section class="grid2">
           <div class="card">

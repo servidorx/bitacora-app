@@ -182,6 +182,15 @@ const SCHEMA_MIGRATIONS = [
   ['meetings', 'notified INTEGER NOT NULL DEFAULT 0'],
   ['reminders', 'remind_offset_minutes INTEGER'],
   ['reminders', 'notified INTEGER NOT NULL DEFAULT 0'],
+  // Insights con IA: un resumen corto por hogar (se regenera ~1 vez por día) y,
+  // si hay algo que amerita avisar antes, una alerta aparte. Las columnas
+  // last_weekly_at / last_monthly_at evitan mandar el resumen por WhatsApp más
+  // de una vez por semana/mes.
+  ['households', 'insight_text TEXT'],
+  ['households', 'insight_alert TEXT'],
+  ['households', 'insight_at TEXT'],
+  ['households', 'last_weekly_at TEXT'],
+  ['households', 'last_monthly_at TEXT'],
 ];
 
 let impl;

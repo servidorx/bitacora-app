@@ -5,7 +5,9 @@ const bcrypt = require('bcryptjs');
 const path = require('node:path');
 const db = require('./db');
 const wsp = require('./wsp');
+const ai = require('./ai');
 const { parseMessage } = require('./wsp-parser');
+const { aiParseMessage } = require('./ai-parser');
 
 const inProd = db.usingPostgres;
 
@@ -207,6 +209,24 @@ async function handleIncomingWhatsapp(item) {
     return;
   }
 
+  const hh = await db.get(
+    `SELECT h.* FROM households h JOIN household_members m ON m.household_id = h.id WHERE m.user_id = ? LIMIT 1`,
+    [user.id]
+  );
+  if (!hh) return;
+
+  // Con la IA configurada, el mensaje se interpreta libre: gasto, ingreso,
+  // reunión, recordatorio o pregunta, incluso varias cosas mezcladas en un
+  // mismo mensaje. aiParseMessage devuelve null si la IA no está configurada
+  // o si algo falló — ahí cae al parser de reglas fijas de siempre (que solo
+  // entiende gastos/ingresos con un monto reconocible), para que la carga por
+  // WhatsApp nunca quede rota del todo.
+  const acciones = await aiParseMessage(body);
+  if (acciones !== null) {
+    await handleAiAcciones(sender, user, hh, acciones);
+    return;
+  }
+
   const parsed = parseMessage(body);
   if (!parsed) {
     await wsp.sendText(
@@ -216,11 +236,6 @@ async function handleIncomingWhatsapp(item) {
     return;
   }
 
-  const hh = await db.get(
-    `SELECT h.* FROM households h JOIN household_members m ON m.household_id = h.id WHERE m.user_id = ? LIMIT 1`,
-    [user.id]
-  );
-  if (!hh) return;
   const myAccount = await db.get('SELECT * FROM accounts WHERE household_id = ? AND owner_user_id = ? LIMIT 1', [
     hh.id,
     user.id,
@@ -239,6 +254,243 @@ async function handleIncomingWhatsapp(item) {
   await wsp.sendText(sender, `✅ ${tipoLabel}: ${money(parsed.amount)} en ${parsed.category} (${parsed.description}).`);
 }
 
+// Aplica la lista de acciones que entendió la IA (ver ai-parser.js): carga
+// cada gasto/ingreso/reunión/recordatorio en la base, contesta preguntas, y
+// al final le manda al usuario una sola confirmación con todo junto.
+async function handleAiAcciones(sender, user, hh, acciones) {
+  if (acciones.length === 0) {
+    await wsp.sendText(
+      sender,
+      'No encontré nada para cargar en ese mensaje. Probá algo como "Gasté 5000 en nafta", "Tengo reunión con el cole el jueves a las 15" o "Recordame pagar las expensas".'
+    );
+    return;
+  }
+
+  const myAccount = await db.get('SELECT * FROM accounts WHERE household_id = ? AND owner_user_id = ? LIMIT 1', [
+    hh.id,
+    user.id,
+  ]);
+
+  const confirmaciones = [];
+  for (const a of acciones) {
+    if (a.tipo === 'gasto' || a.tipo === 'ingreso') {
+      const amount = a.tipo === 'gasto' ? -a.monto : a.monto;
+      const now = new Date().toISOString();
+      await db.run(
+        `INSERT INTO transactions (household_id, account_id, owner_user_id, amount, category, description, occurred_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [hh.id, myAccount ? myAccount.id : null, user.id, amount, a.categoria, a.descripcion, now.slice(0, 10), now]
+      );
+      if (myAccount) {
+        await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [amount, myAccount.id]);
+      }
+      const label = a.tipo === 'gasto' ? 'Gasto registrado' : 'Ingreso registrado';
+      confirmaciones.push(`✅ ${label}: ${money(amount)} en ${a.categoria} (${a.descripcion})`);
+    } else if (a.tipo === 'reunion') {
+      await db.run(
+        'INSERT INTO meetings (household_id, owner_user_id, title, when_at, notes, remind_offset_minutes, notified) VALUES (?, ?, ?, ?, ?, ?, 0)',
+        [hh.id, user.id, a.titulo, a.cuando, a.notas, a.aviso_minutos]
+      );
+      const target = parseLocalAR(a.cuando);
+      confirmaciones.push(`✅ Reunión agendada: ${a.titulo}${target ? ` — ${formatWhenAR(target)}` : ''}`);
+    } else if (a.tipo === 'recordatorio') {
+      await db.run(
+        'INSERT INTO reminders (household_id, owner_user_id, text, due_date, done, remind_offset_minutes, notified) VALUES (?, ?, ?, ?, 0, ?, 0)',
+        [hh.id, user.id, a.texto, a.cuando, a.aviso_minutos]
+      );
+      const target = a.cuando ? parseLocalAR(a.cuando) : null;
+      confirmaciones.push(`✅ Recordatorio: ${a.texto}${target ? ` — ${formatWhenAR(target)}` : ''}`);
+    } else if (a.tipo === 'pregunta') {
+      confirmaciones.push(await answerQuestion(hh, a.consulta));
+    }
+  }
+
+  await wsp.sendText(sender, confirmaciones.join('\n'));
+}
+
+// ---------- insights con IA (panel + resúmenes por WhatsApp) ----------
+
+// Resumen compacto de la situación del hogar (este mes vs el anterior, esta
+// semana vs la anterior, próximos vencimientos/agenda) para dárselo a la IA
+// como contexto. A propósito no manda todos los movimientos uno por uno —
+// alcanza con los totales para que el modelo razone, y mantiene el costo por
+// llamada bajo.
+async function buildStatsSnapshot(hh) {
+  const now = new Date();
+  const todayStr = now.toISOString().slice(0, 10);
+  const thisMonthPrefix = todayStr.slice(0, 7);
+  const prevMonthPrefix = new Date(now.getFullYear(), now.getMonth() - 1, 1).toISOString().slice(0, 7);
+
+  const txs = await db.all(
+    `SELECT amount, category, occurred_at FROM transactions WHERE household_id = ? AND occurred_at >= ? ORDER BY occurred_at ASC`,
+    [hh.id, prevMonthPrefix + '-01']
+  );
+
+  const ingresosDe = (list) => list.reduce((s, t) => (Number(t.amount) > 0 ? s + Number(t.amount) : s), 0);
+  const gastosDe = (list) => list.reduce((s, t) => (Number(t.amount) < 0 ? s + -Number(t.amount) : s), 0);
+  const porCategoria = (list) => {
+    const map = {};
+    for (const t of list) {
+      if (Number(t.amount) >= 0) continue;
+      map[t.category] = (map[t.category] || 0) + -Number(t.amount);
+    }
+    return map;
+  };
+
+  const thisMonthTx = txs.filter((t) => t.occurred_at.startsWith(thisMonthPrefix));
+  const prevMonthTx = txs.filter((t) => t.occurred_at.startsWith(prevMonthPrefix));
+  const sevenDaysAgo = new Date(now.getTime() - 7 * 86400000).toISOString().slice(0, 10);
+  const fourteenDaysAgo = new Date(now.getTime() - 14 * 86400000).toISOString().slice(0, 10);
+  const thisWeekTx = txs.filter((t) => t.occurred_at >= sevenDaysAgo);
+  const lastWeekTx = txs.filter((t) => t.occurred_at >= fourteenDaysAgo && t.occurred_at < sevenDaysAgo);
+
+  const accounts = await db.all('SELECT name, balance FROM accounts WHERE household_id = ?', [hh.id]);
+  const patrimonio = accounts.reduce((s, a) => s + Number(a.balance), 0);
+
+  // Las tarjetas solo guardan el día del mes de cierre/vencimiento (no una
+  // fecha calendario), y eso le daba pie a la IA a inventar o confundir
+  // fechas y estados — acá se le arma la próxima fecha concreta y un estado
+  // en texto plano, para que no tenga que adivinar nada.
+  const artNow = new Date(now.getTime() - 3 * 3600 * 1000);
+  function nextDueDate(dueDay) {
+    let d = new Date(Date.UTC(artNow.getUTCFullYear(), artNow.getUTCMonth(), dueDay));
+    if (d < artNow) d = new Date(Date.UTC(artNow.getUTCFullYear(), artNow.getUTCMonth() + 1, dueDay));
+    return d.toISOString().slice(0, 10);
+  }
+  const cardsRaw = await db.all(
+    'SELECT name, due_day, statement_total, minimum_payment, paid FROM cards WHERE household_id = ?',
+    [hh.id]
+  );
+  const cards = cardsRaw.map((c) => ({
+    nombre: c.name,
+    total_resumen: Number(c.statement_total),
+    pago_minimo: c.minimum_payment ? Number(c.minimum_payment) : null,
+    estado: c.paid ? 'pagada' : 'pendiente de pago',
+    proximo_vencimiento: nextDueDate(c.due_day),
+  }));
+  const agenda = await db.all(
+    `SELECT title AS texto, when_at AS cuando, 'reunion' AS tipo FROM meetings WHERE household_id = ? AND when_at >= ?
+     UNION ALL
+     SELECT text AS texto, due_date AS cuando, 'recordatorio' AS tipo FROM reminders WHERE household_id = ? AND done = 0 AND due_date >= ?
+     ORDER BY cuando ASC LIMIT 10`,
+    [hh.id, todayStr, hh.id, todayStr]
+  );
+
+  return {
+    hoy: todayStr,
+    patrimonio,
+    esteMes: { ingresos: ingresosDe(thisMonthTx), gastos: gastosDe(thisMonthTx), porCategoria: porCategoria(thisMonthTx) },
+    mesAnterior: { ingresos: ingresosDe(prevMonthTx), gastos: gastosDe(prevMonthTx), porCategoria: porCategoria(prevMonthTx) },
+    estaSemana: { gastos: gastosDe(thisWeekTx) },
+    semanaAnterior: { gastos: gastosDe(lastWeekTx) },
+    tarjetas: cards,
+    proximaAgenda: agenda,
+  };
+}
+
+// Genera (una vez por día, ver runDailyInsights) el resumen corto que se
+// muestra en el panel y, si hay algo que amerite avisar antes, una alerta
+// aparte que además se manda por WhatsApp.
+async function generateInsight(hh) {
+  const snapshot = await buildStatsSnapshot(hh);
+  const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos). Estos son TODOS los datos disponibles — usalos tal cual están, sobre todo "estado" y "proximo_vencimiento" de las tarjetas, nunca inventes ni deduzcas una fecha o un estado distinto al que figura acá:\n${JSON.stringify(snapshot)}\n\nEscribí un resumen MUY corto (1-2 oraciones, en español, tono cercano y directo, sin emojis de más) con lo más relevante de su situación financiera o agenda ahora mismo — una comparación, una tendencia, algo útil, concreto y con números reales de los datos de arriba. Si además hay algo que amerite avisarles pronto y de forma proactiva (una tarjeta "pendiente de pago" cuyo "proximo_vencimiento" esté cerca, un gasto fuera de lo común para esa categoría, algo así), agregalo como alerta aparte, citando el dato exacto. Si no hay nada así, o si no estás seguro, "alert" va en null.\n\nRespondé SOLO con este JSON, sin texto alrededor ni bloques de código:\n{"insight":"...","alert":"..."|null}`;
+  const raw = await ai.ask({ prompt, maxTokens: 400 });
+  const json = ai.extractJson(raw);
+  if (!json || typeof json.insight !== 'string') return;
+
+  const insight = json.insight.slice(0, 500);
+  const alert = json.alert && typeof json.alert === 'string' ? json.alert.slice(0, 300) : null;
+  await db.run('UPDATE households SET insight_text = ?, insight_alert = ?, insight_at = ? WHERE id = ?', [
+    insight,
+    alert,
+    new Date().toISOString(),
+    hh.id,
+  ]);
+  if (alert) {
+    await notifyHousehold(hh.id, null, `⚡ ${alert}`);
+  }
+}
+
+function artDateParts(d = new Date()) {
+  const art = new Date(d.getTime() - 3 * 3600 * 1000);
+  return { dateStr: art.toISOString().slice(0, 10), weekday: art.getUTCDay(), dayOfMonth: art.getUTCDate() };
+}
+
+// Lunes de la semana de esa fecha (clave simple para no repetir el resumen
+// semanal más de una vez por semana — no hace falta el cálculo ISO-8601 completo).
+function mondayOf(dateStr) {
+  const d = new Date(dateStr + 'T00:00:00Z');
+  const day = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() - day + 1);
+  return d.toISOString().slice(0, 10);
+}
+
+// Los lunes manda el resumen semanal por WhatsApp, y el día 1 de cada mes el
+// mensual — cada uno como mucho una vez (queda guardado en households).
+async function maybeSendPeriodicSummary(hh) {
+  const { dateStr, weekday, dayOfMonth } = artDateParts();
+
+  const weekKey = mondayOf(dateStr);
+  if (weekday === 1 && hh.last_weekly_at !== weekKey) {
+    const snapshot = await buildStatsSnapshot(hh);
+    const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos — son TODOS los datos disponibles, no inventes nada que no esté acá):\n${JSON.stringify(snapshot)}\n\nEscribí un mensaje de WhatsApp corto (2-4 oraciones, español, tono cercano) con el resumen de la semana que pasó: cuánto gastaron, en qué, y cómo se compara con la semana anterior. Como mucho un emoji, al principio. Respondé solo el texto del mensaje, nada de JSON.`;
+    const text = await ai.ask({ prompt, maxTokens: 300 });
+    if (text) {
+      await notifyHousehold(hh.id, null, `📊 ${text}`);
+      await db.run('UPDATE households SET last_weekly_at = ? WHERE id = ?', [weekKey, hh.id]);
+    }
+  }
+
+  const monthKey = dateStr.slice(0, 7);
+  if (dayOfMonth === 1 && hh.last_monthly_at !== monthKey) {
+    const snapshot = await buildStatsSnapshot(hh);
+    const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos — son TODOS los datos disponibles, no inventes nada que no esté acá):\n${JSON.stringify(snapshot)}\n\nEscribí un mensaje de WhatsApp (3-5 oraciones, español, tono cercano) con el resumen del mes que cerró: ingresos, gastos totales, las categorías donde más gastaron, y cómo se compara con el mes anterior. Como mucho un emoji, al principio. Respondé solo el texto del mensaje, nada de JSON.`;
+    const text = await ai.ask({ prompt, maxTokens: 400 });
+    if (text) {
+      await notifyHousehold(hh.id, null, `🗓️ ${text}`);
+      await db.run('UPDATE households SET last_monthly_at = ? WHERE id = ?', [monthKey, hh.id]);
+    }
+  }
+}
+
+// Responde una pregunta sobre sus propias finanzas/agenda desde WhatsApp,
+// usando el mismo resumen compacto como contexto (nunca le manda a la IA
+// datos de otro hogar).
+async function answerQuestion(hh, consulta) {
+  const snapshot = await buildStatsSnapshot(hh);
+  const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos — estos son TODOS los datos disponibles, no inventes nada que no esté acá):\n${JSON.stringify(snapshot)}\n\nPregunta: "${consulta}"\n\nRespondé en español, en 1-3 oraciones, directo y con los números concretos que tengas. Si la pregunta no se puede responder con estos datos, decilo. Respondé solo el texto de la respuesta, nada de JSON ni de formato especial.`;
+  const text = await ai.ask({ prompt, maxTokens: 300 });
+  return text ? `💬 ${text}` : '🤔 No pude procesar esa pregunta, probá de nuevo en un rato.';
+}
+
+// Corre (como mucho) una vez por día por hogar: genera el insight del panel
+// y, si corresponde, el resumen semanal/mensual por WhatsApp. Se llama desde
+// el mismo intervalo que checkReminders (ver start()); acá adentro se filtra
+// para no gastar una llamada a la IA de más si ya se generó hoy.
+async function runDailyInsights() {
+  if (!ai.configured()) return { skipped: true };
+  const households = await db.all('SELECT * FROM households');
+  const todayStr = new Date().toISOString().slice(0, 10);
+  let generated = 0;
+  for (const hh of households) {
+    const alreadyToday = hh.insight_at && String(hh.insight_at).slice(0, 10) === todayStr;
+    if (!alreadyToday) {
+      try {
+        await generateInsight(hh);
+        generated += 1;
+      } catch (err) {
+        console.error('[ai] error generando insight para hogar', hh.id, err);
+      }
+    }
+    try {
+      await maybeSendPeriodicSummary(hh);
+    } catch (err) {
+      console.error('[ai] error en resumen periódico para hogar', hh.id, err);
+    }
+  }
+  return { generated };
+}
+
 async function handleWhatsappWebhookPayload(rawBody, eventHeader) {
   const payload = JSON.parse(rawBody.toString('utf8'));
   if (eventHeader && eventHeader !== 'whatsapp.message.received') return;
@@ -253,13 +505,17 @@ async function start() {
   await db.seedIfEmpty();
 
   // Chequeo periódico de avisos por WhatsApp (reuniones/recordatorios con
-  // anticipación configurada). Corre cada 10 minutos mientras el proceso
-  // está despierto, más una primera pasada corta después de arrancar.
+  // anticipación configurada) y de insights con IA (se regeneran como mucho
+  // una vez por día por hogar, aunque este chequeo corra cada 10 minutos).
+  // Corre mientras el proceso está despierto, más una primera pasada corta
+  // después de arrancar.
   setTimeout(() => {
     checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo inicial:', err));
+    runDailyInsights().catch((err) => console.error('[ai] error en el chequeo inicial de insights:', err));
   }, 15 * 1000).unref();
   setInterval(() => {
     checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo periódico:', err));
+    runDailyInsights().catch((err) => console.error('[ai] error en el chequeo periódico de insights:', err));
   }, 10 * 60 * 1000).unref();
 
   if (inProd) {
@@ -467,7 +723,8 @@ async function start() {
     }
     try {
       const result = await checkReminders();
-      res.json({ ok: true, ...result });
+      const insights = await runDailyInsights();
+      res.json({ ok: true, ...result, insights });
     } catch (err) {
       console.error('[recordatorios] error en chequeo disparado externamente:', err);
       res.status(500).json({ error: 'error interno' });
@@ -517,6 +774,10 @@ async function start() {
         cards,
         meetings,
         reminders,
+        insight: hh.insight_text
+          ? { text: hh.insight_text, alert: hh.insight_alert || null, generated_at: hh.insight_at }
+          : null,
+        ai_configured: ai.configured(),
       });
     } catch (err) {
       next(err);
