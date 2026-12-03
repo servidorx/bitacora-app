@@ -73,16 +73,13 @@ datos separados por cliente, el mismo diseño ahora vivo), pero para
 subirlo a producción con clientes pagando faltan cosas que a propósito
 dejé afuera de este primer corte:
 
-- **Base de datos de verdad en producción.** SQLite vive en un solo
-  archivo en este servidor — perfecto para probar local, pero en Render
-  se reemplaza por Postgres (el único archivo que cambia es `db.js`; las
-  rutas de `server.js` quedan iguales).
-- **Sesiones persistentes.** Ahora las sesiones viven en la memoria del
-  proceso — si el servidor se reinicia, todos quedan desconectados. En
-  producción hace falta guardarlas en la base (por ejemplo con
-  `connect-pg-simple`).
-- **Cookies seguras.** Falta activar `cookie: { secure: true }`, que
-  solo funciona bajo HTTPS (Render lo da gratis).
+- ~~**Base de datos de verdad en producción.**~~ Resuelto: en Render usa
+  Postgres (`db.js` detecta `DATABASE_URL` y cambia de SQLite a Postgres
+  solo).
+- ~~**Sesiones persistentes.**~~ Resuelto: en producción las sesiones se
+  guardan en la base con `connect-pg-simple`.
+- ~~**Cookies seguras.**~~ Resuelto: `cookie.secure` se activa solo
+  cuando corre con Postgres (o sea, en producción).
 - **Invitar a la pareja de verdad.** El código de invitación ya existe
   en la base (`invite_code`) y hay un endpoint (`/api/join`) para
   usarlo, pero todavía no hay una pantalla para cargarlo — hoy solo se
@@ -94,3 +91,30 @@ dejé afuera de este primer corte:
 
 Nada de esto cambia el diseño ni la estructura de datos — son capas que
 se agregan arriba de lo que ya está funcionando acá.
+
+## Cargar movimientos por WhatsApp (Kapso)
+
+Cada usuario puede vincular su WhatsApp desde el panel (botón "Generar
+código" en la tarjeta de arriba) y a partir de ahí cargar gastos/ingresos
+mandando un mensaje de texto libre, por ejemplo "Gasté 5000 en nafta" o
+"Cobré el sueldo 450000". El bot interpreta el mensaje con reglas simples
+(`wsp-parser.js`: busca un monto, adivina si es gasto o ingreso, y le
+asigna una categoría por palabras clave) — no usa IA todavía, así que a
+veces va a necesitar que el mensaje sea medio explícito.
+
+Para activarlo hace falta una cuenta en [Kapso](https://kapso.com) (son
+Business Partner oficial de WhatsApp, usan la Cloud API de Meta — no hay
+riesgo de que baneen el número) con tu propio SIM verificado, y cargar
+tres variables de entorno en Render:
+
+- `KAPSO_API_KEY` — la API key de tu cuenta de Kapso.
+- `KAPSO_PHONE_NUMBER_ID` — el ID del número que verificaste en Kapso.
+- `KAPSO_WEBHOOK_SECRET` — un secreto que vos elegís (cualquier texto
+  largo al azar) y que tenés que cargar **dos veces**: acá como variable
+  de entorno, y en Kapso al registrar el webhook (`secret_key`).
+
+El webhook que hay que apuntar en Kapso es
+`https://TU-APP.onrender.com/api/whatsapp/webhook`, evento
+`whatsapp.message.received`. Mientras esas tres variables no estén
+cargadas, el panel simplemente no muestra la opción de WhatsApp (no
+rompe nada).

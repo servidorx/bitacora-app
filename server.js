@@ -4,10 +4,95 @@ const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const path = require('node:path');
 const db = require('./db');
+const wsp = require('./wsp');
+const { parseMessage } = require('./wsp-parser');
 
 const inProd = db.usingPostgres;
 
 const app = express();
+
+function money(n) {
+  return (n < 0 ? '-$' : '$') + Math.abs(Math.round(n)).toLocaleString('es-AR');
+}
+
+function normalizePhone(p) {
+  return String(p || '').replace(/[^\d]/g, '');
+}
+
+async function handleIncomingWhatsapp(item) {
+  const message = item.message || {};
+  const conversation = item.conversation || {};
+  const sender = message.from || conversation.phone_number;
+  if (!sender) return;
+
+  if (message.type && message.type !== 'text') {
+    await wsp.sendText(sender, 'Por ahora solo puedo leer mensajes de texto 🙂');
+    return;
+  }
+  const body = message.text && message.text.body;
+  if (!body) return;
+
+  const phone = normalizePhone(sender);
+  const user = await db.get('SELECT * FROM users WHERE phone = ?', [phone]);
+
+  if (!user) {
+    const code = body.trim().toUpperCase();
+    const candidate = await db.get('SELECT * FROM users WHERE wsp_link_code = ?', [code]);
+    if (candidate) {
+      await db.run('UPDATE users SET phone = ?, wsp_link_code = NULL WHERE id = ?', [phone, candidate.id]);
+      await wsp.sendText(
+        sender,
+        `¡Listo, ${candidate.display_name}! Tu WhatsApp quedó vinculado a tu Bitácora. De ahora en más escribime algo como "Gasté 5000 en nafta" y lo cargo solo.`
+      );
+    } else {
+      await wsp.sendText(
+        sender,
+        'No te reconozco todavía. Entrá a tu panel de Bitácora, generá tu código de vinculación y mandámelo acá.'
+      );
+    }
+    return;
+  }
+
+  const parsed = parseMessage(body);
+  if (!parsed) {
+    await wsp.sendText(
+      sender,
+      'No encontré un monto en ese mensaje. Probá algo como "Gasté 5000 en nafta" o "Cobré el sueldo 450000".'
+    );
+    return;
+  }
+
+  const hh = await db.get(
+    `SELECT h.* FROM households h JOIN household_members m ON m.household_id = h.id WHERE m.user_id = ? LIMIT 1`,
+    [user.id]
+  );
+  if (!hh) return;
+  const myAccount = await db.get('SELECT * FROM accounts WHERE household_id = ? AND owner_user_id = ? LIMIT 1', [
+    hh.id,
+    user.id,
+  ]);
+  const now = new Date().toISOString();
+  await db.run(
+    `INSERT INTO transactions (household_id, account_id, owner_user_id, amount, category, description, occurred_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [hh.id, myAccount ? myAccount.id : null, user.id, parsed.amount, parsed.category, parsed.description, now.slice(0, 10), now]
+  );
+  if (myAccount) {
+    await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [parsed.amount, myAccount.id]);
+  }
+
+  const tipoLabel = parsed.amount < 0 ? 'Gasto registrado' : 'Ingreso registrado';
+  await wsp.sendText(sender, `✅ ${tipoLabel}: ${money(parsed.amount)} en ${parsed.category} (${parsed.description}).`);
+}
+
+async function handleWhatsappWebhookPayload(rawBody, eventHeader) {
+  const payload = JSON.parse(rawBody.toString('utf8'));
+  if (eventHeader && eventHeader !== 'whatsapp.message.received') return;
+  const items = payload.batch ? payload.data || [] : [payload];
+  for (const item of items) {
+    await handleIncomingWhatsapp(item);
+  }
+}
 
 async function start() {
   await db.init();
@@ -27,6 +112,19 @@ async function start() {
       createTableIfMissing: true,
     });
   }
+
+  // Este webhook necesita el body SIN parsear (para verificar la firma), así
+  // que va con su propio parser "raw" y antes del express.json() global.
+  app.post('/api/whatsapp/webhook', express.raw({ type: 'application/json' }), (req, res) => {
+    const signature = req.get('X-Webhook-Signature');
+    if (!wsp.verifySignature(req.body, signature)) {
+      return res.status(401).send('firma inválida');
+    }
+    res.status(200).send('ok');
+    handleWhatsappWebhookPayload(req.body, req.get('X-Webhook-Event')).catch((err) => {
+      console.error('Error procesando webhook de WhatsApp:', err);
+    });
+  });
 
   app.use(express.json());
   app.use(
@@ -148,9 +246,33 @@ async function start() {
 
   app.get('/api/me', requireAuth, async (req, res, next) => {
     try {
-      const user = await db.get('SELECT id, email, display_name, initial FROM users WHERE id = ?', [req.session.userId]);
+      const user = await db.get('SELECT id, email, display_name, initial, phone, wsp_link_code FROM users WHERE id = ?', [
+        req.session.userId,
+      ]);
       const hh = await currentHousehold(req.session.userId);
-      res.json({ user, household: hh ? { id: hh.id, name: hh.name, type: hh.type, invite_code: hh.invite_code } : null });
+      res.json({
+        user: { ...user, wsp_configured: wsp.configured() },
+        household: hh ? { id: hh.id, name: hh.name, type: hh.type, invite_code: hh.invite_code } : null,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/whatsapp/link-code', requireAuth, async (req, res, next) => {
+    try {
+      const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+      await db.run('UPDATE users SET wsp_link_code = ? WHERE id = ?', [code, req.session.userId]);
+      res.json({ ok: true, code });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/whatsapp/unlink', requireAuth, async (req, res, next) => {
+    try {
+      await db.run('UPDATE users SET phone = NULL, wsp_link_code = NULL WHERE id = ?', [req.session.userId]);
+      res.json({ ok: true });
     } catch (err) {
       next(err);
     }

@@ -182,6 +182,10 @@ if (usingPostgres) {
   impl = {
     async init() {
       await pool.query(SCHEMA_POSTGRES);
+      // Migración chica para el link con WhatsApp: agrega las columnas solo si
+      // todavía no existen, así es segura de correr contra la base ya en uso.
+      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT');
+      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS wsp_link_code TEXT');
     },
     async get(sql, params = []) {
       const r = await pool.query(toPgSql(sql), params);
@@ -207,6 +211,15 @@ if (usingPostgres) {
   impl = {
     async init() {
       sqliteDb.exec(SCHEMA_SQLITE);
+      // Mismo propósito que en Postgres, pero SQLite no tiene "ADD COLUMN IF
+      // NOT EXISTS" — se intenta y se ignora el error si ya existe.
+      for (const col of ['phone TEXT', 'wsp_link_code TEXT']) {
+        try {
+          sqliteDb.exec(`ALTER TABLE users ADD COLUMN ${col}`);
+        } catch (err) {
+          if (!/duplicate column name/i.test(err.message)) throw err;
+        }
+      }
     },
     async get(sql, params = []) {
       return sqliteDb.prepare(sql).get(...params);

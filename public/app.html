@@ -64,6 +64,7 @@
           <div class="eyebrow">Hola, ${me.user.display_name}</div>
           <div class="num mono">${money(dash.cashflow.ingresos)}</div>
           <div class="sub">Ingresos registrados del hogar "${dash.household.name}" este mes. Gastos: ${money(dash.cashflow.gastos)} · Balance: ${money(dash.cashflow.balance)}.</div>
+          <div id="wsp-box" style="margin-top:1.1rem; padding-top:1rem; border-top:1px solid var(--line);"></div>
         </section>
 
         <section class="grid2">
@@ -93,7 +94,58 @@
 
         <section class="grid2">
           <div class="card">
-            <div class="card-head"><h2>🧾 Movimientos</h2><span class="sub">Más reciente primero</span></div>
+            <div class="card-head">
+              <h2>🧾 Movimientos</h2>
+              <div style="display:flex; align-items:center; gap:0.6rem;">
+                <span class="sub">Más reciente primero</span>
+                <button type="button" class="iconbtn" id="btn-toggle-addmov" title="Agregar movimiento">+</button>
+              </div>
+            </div>
+
+            <form id="form-addmov" class="addform" hidden>
+              <div class="segbtn">
+                <button type="button" class="active gasto" data-tipo="gasto">Gasto</button>
+                <button type="button" class="ingreso" data-tipo="ingreso">Ingreso</button>
+              </div>
+              <input type="hidden" id="mov-tipo" value="gasto">
+              <div class="row2">
+                <div class="field"><label>Monto</label><input type="number" id="mov-monto" min="0" step="1" inputmode="decimal" required></div>
+                <div class="field"><label>Fecha</label><input type="date" id="mov-fecha" required></div>
+              </div>
+              <div class="row2">
+                <div class="field">
+                  <label>Categoría</label>
+                  <input type="text" id="mov-categoria" list="mov-categorias" required>
+                  <datalist id="mov-categorias">
+                    ${[...new Set(dash.categorias.map((c) => c.category).concat(['Ingreso', 'Vivienda', 'Supermercado', 'Transporte', 'Salud', 'Ocio', 'Servicios', 'Otros']))]
+                      .map((c) => `<option value="${c}">`)
+                      .join('')}
+                  </datalist>
+                </div>
+                <div class="field"><label>Descripción</label><input type="text" id="mov-desc" required></div>
+              </div>
+              <div class="row2">
+                <div class="field">
+                  <label>Cuenta</label>
+                  <select id="mov-cuenta">
+                    ${dash.accounts.map((a) => `<option value="${a.id}">${a.name}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Quién</label>
+                  <select id="mov-quien">
+                    <option value="">Compartido</option>
+                    ${dash.members.map((m) => `<option value="${m.id}">${m.display_name}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+              <div class="errmsg" id="mov-err"></div>
+              <div class="actions">
+                <button type="submit" class="btn">Guardar movimiento</button>
+                <button type="button" class="btn ghost" id="btn-cancel-addmov">Cancelar</button>
+              </div>
+            </form>
+
             ${dash.movimientos
               .map(
                 (t) => `
@@ -173,11 +225,107 @@
         </section>
       `;
 
+      // ---------- vincular WhatsApp ----------
+      const wspBox = document.getElementById('wsp-box');
+      function renderWspBox() {
+        if (!me.user.wsp_configured) {
+          wspBox.innerHTML = `<div class="note" style="margin-top:0;">📱 La carga por WhatsApp todavía no está activada para este panel.</div>`;
+          return;
+        }
+        if (me.user.phone) {
+          wspBox.innerHTML = `
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
+              <span class="sub" style="margin:0;">📱 WhatsApp vinculado — escribile al bot para cargar movimientos.</span>
+              <button type="button" class="btn ghost" id="btn-wsp-unlink" style="width:auto; padding:0.4rem 0.8rem; font-size:0.76rem;">Desvincular</button>
+            </div>`;
+          document.getElementById('btn-wsp-unlink').addEventListener('click', async () => {
+            await fetch('/api/whatsapp/unlink', { method: 'POST' });
+            load();
+          });
+        } else {
+          const codeLine = me.user.wsp_link_code
+            ? `Tu código: <b class="mono">${me.user.wsp_link_code}</b> — mandáselo por WhatsApp al bot para vincular tu número.`
+            : 'Generá un código y mandáselo por WhatsApp al bot para vincular tu número.';
+          wspBox.innerHTML = `
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:0.6rem; flex-wrap:wrap;">
+              <span class="sub" style="margin:0;">📱 ${codeLine}</span>
+              <button type="button" class="btn ghost" id="btn-wsp-gen" style="width:auto; padding:0.4rem 0.8rem; font-size:0.76rem;">${me.user.wsp_link_code ? 'Nuevo código' : 'Generar código'}</button>
+            </div>`;
+          document.getElementById('btn-wsp-gen').addEventListener('click', async () => {
+            const r = await fetch('/api/whatsapp/link-code', { method: 'POST' });
+            const data = await r.json();
+            me.user.wsp_link_code = data.code;
+            renderWspBox();
+          });
+        }
+      }
+      renderWspBox();
+
       root.querySelectorAll('.rem-row').forEach((row) => {
         row.addEventListener('click', async () => {
           await fetch(`/api/reminders/${row.dataset.id}/toggle`, { method: 'POST' });
           load();
         });
+      });
+
+      // ---------- agregar movimiento ----------
+      const formAddMov = document.getElementById('form-addmov');
+      const btnToggleAddMov = document.getElementById('btn-toggle-addmov');
+      const btnCancelAddMov = document.getElementById('btn-cancel-addmov');
+      const movFecha = document.getElementById('mov-fecha');
+      const movTipo = document.getElementById('mov-tipo');
+      const movErr = document.getElementById('mov-err');
+
+      movFecha.value = new Date().toISOString().slice(0, 10);
+
+      btnToggleAddMov.addEventListener('click', () => {
+        formAddMov.hidden = !formAddMov.hidden;
+        if (!formAddMov.hidden) document.getElementById('mov-monto').focus();
+      });
+      btnCancelAddMov.addEventListener('click', () => {
+        formAddMov.reset();
+        movFecha.value = new Date().toISOString().slice(0, 10);
+        movErr.textContent = '';
+        formAddMov.hidden = true;
+      });
+
+      formAddMov.querySelectorAll('.segbtn button').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          formAddMov.querySelectorAll('.segbtn button').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+          movTipo.value = btn.dataset.tipo;
+        });
+      });
+
+      formAddMov.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        movErr.textContent = '';
+        const montoRaw = Number(document.getElementById('mov-monto').value);
+        if (!montoRaw || montoRaw <= 0) {
+          movErr.textContent = 'Ingresá un monto mayor a cero.';
+          return;
+        }
+        const amount = movTipo.value === 'gasto' ? -montoRaw : montoRaw;
+        const payload = {
+          amount,
+          category: document.getElementById('mov-categoria').value.trim(),
+          description: document.getElementById('mov-desc').value.trim(),
+          occurred_at: movFecha.value,
+          account_id: document.getElementById('mov-cuenta').value || null,
+          owner_user_id: document.getElementById('mov-quien').value || null,
+        };
+        try {
+          const r = await fetch('/api/transactions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar el movimiento');
+          load();
+        } catch (ex) {
+          movErr.textContent = ex.message;
+        }
       });
     }
 
