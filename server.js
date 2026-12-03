@@ -19,6 +19,108 @@ function normalizePhone(p) {
   return String(p || '').replace(/[^\d]/g, '');
 }
 
+// ---------- avisos por WhatsApp de reuniones y recordatorios ----------
+// Los <input type="datetime-local"> del panel no llevan huso horario
+// ("2026-12-03T18:00"); como el usuario vive en Argentina pero el servidor de
+// Render corre en UTC, hay que asumir explícitamente esa hora como -03:00 acá
+// — si no, el aviso saldría 3 horas corrido.
+function parseLocalAR(dt) {
+  if (!dt) return null;
+  let s = String(dt).trim();
+  if (!s.includes('T')) return null; // sin hora, no se puede calcular un aviso
+  if (!/[zZ]|[+-]\d{2}:?\d{2}$/.test(s)) {
+    const [datePart, timePart] = s.split('T');
+    const colons = (timePart.match(/:/g) || []).length;
+    s = `${datePart}T${colons >= 2 ? timePart : timePart + ':00'}-03:00`;
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatWhenAR(d) {
+  return d.toLocaleString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+async function phonesForNotify(householdId, ownerUserId) {
+  if (ownerUserId) {
+    const u = await db.get('SELECT phone FROM users WHERE id = ?', [ownerUserId]);
+    return u && u.phone ? [u.phone] : [];
+  }
+  const rows = await db.all(
+    `SELECT u.phone FROM users u JOIN household_members m ON m.user_id = u.id
+     WHERE m.household_id = ? AND u.phone IS NOT NULL`,
+    [householdId]
+  );
+  return rows.map((r) => r.phone).filter(Boolean);
+}
+
+async function notifyHousehold(householdId, ownerUserId, text) {
+  const phones = await phonesForNotify(householdId, ownerUserId);
+  for (const phone of phones) {
+    try {
+      await wsp.sendText(phone, text);
+    } catch (err) {
+      console.error('[recordatorios] no se pudo avisar a', phone, err.message);
+    }
+  }
+  return phones.length;
+}
+
+// Revisa reuniones y recordatorios con aviso por WhatsApp configurado y, a
+// los que ya les llegó el momento, les avisa al dueño (o a todo el hogar si
+// es compartido) y los marca como avisados para no repetir. Se corre sola
+// cada 10 minutos mientras el servidor está despierto (ver start()) y además
+// queda expuesta por /api/internal/check-reminders para poder dispararla
+// desde afuera (por ejemplo un Cron Job de Render) si en algún momento hace
+// falta más precisión de la que da el plan gratis, que duerme el servicio
+// tras un rato sin tráfico.
+async function checkReminders() {
+  if (!wsp.configured()) return { skipped: true };
+  const now = Date.now();
+  let sent = 0;
+
+  const reminders = await db.all(
+    `SELECT * FROM reminders WHERE notified = 0 AND remind_offset_minutes IS NOT NULL AND due_date IS NOT NULL AND done = 0`
+  );
+  for (const r of reminders) {
+    const target = parseLocalAR(r.due_date);
+    if (!target) {
+      await db.run('UPDATE reminders SET notified = 1 WHERE id = ?', [r.id]);
+      continue;
+    }
+    const fireAt = target.getTime() - Number(r.remind_offset_minutes) * 60000;
+    if (now < fireAt) continue;
+    await notifyHousehold(r.household_id, r.owner_user_id, `🔔 Recordatorio: ${r.text} (vence ${formatWhenAR(target)})`);
+    await db.run('UPDATE reminders SET notified = 1 WHERE id = ?', [r.id]);
+    sent += 1;
+  }
+
+  const meetings = await db.all(
+    `SELECT * FROM meetings WHERE notified = 0 AND remind_offset_minutes IS NOT NULL`
+  );
+  for (const m of meetings) {
+    const target = parseLocalAR(m.when_at);
+    if (!target) {
+      await db.run('UPDATE meetings SET notified = 1 WHERE id = ?', [m.id]);
+      continue;
+    }
+    const fireAt = target.getTime() - Number(m.remind_offset_minutes) * 60000;
+    if (now < fireAt) continue;
+    const suffix = m.notes ? ` (${m.notes})` : '';
+    await notifyHousehold(m.household_id, m.owner_user_id, `🔔 ${m.title} — ${formatWhenAR(target)}${suffix}`);
+    await db.run('UPDATE meetings SET notified = 1 WHERE id = ?', [m.id]);
+    sent += 1;
+  }
+
+  return { sent };
+}
+
 // ---------- límite de intentos de login ----------
 // En memoria, por email — alcanza para un solo proceso (que es lo que hay en
 // el plan gratis de Render). Si en algún momento corren varias instancias,
@@ -135,6 +237,16 @@ async function handleWhatsappWebhookPayload(rawBody, eventHeader) {
 async function start() {
   await db.init();
   await db.seedIfEmpty();
+
+  // Chequeo periódico de avisos por WhatsApp (reuniones/recordatorios con
+  // anticipación configurada). Corre cada 10 minutos mientras el proceso
+  // está despierto, más una primera pasada corta después de arrancar.
+  setTimeout(() => {
+    checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo inicial:', err));
+  }, 15 * 1000).unref();
+  setInterval(() => {
+    checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo periódico:', err));
+  }, 10 * 60 * 1000).unref();
 
   if (inProd) {
     // Render corre detrás de un proxy TLS: sin esto, express-session nunca ve
@@ -330,6 +442,24 @@ async function start() {
     }
   });
 
+  // Disparador externo opcional del chequeo de avisos (no usa sesión de
+  // usuario, sino un secreto compartido vía variable de entorno) — pensado
+  // para engancharle algo como un Cron Job de Render más adelante, si hace
+  // falta más precisión que la de los 10 minutos del setInterval de arriba.
+  app.post('/api/internal/check-reminders', express.json(), async (req, res) => {
+    const secret = process.env.INTERNAL_CRON_SECRET;
+    if (!secret || req.get('X-Internal-Secret') !== secret) {
+      return res.status(401).json({ error: 'no autorizado' });
+    }
+    try {
+      const result = await checkReminders();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      console.error('[recordatorios] error en chequeo disparado externamente:', err);
+      res.status(500).json({ error: 'error interno' });
+    }
+  });
+
   // ---------- panel ----------
 
   app.get('/api/dashboard', requireAuth, async (req, res, next) => {
@@ -404,14 +534,41 @@ async function start() {
   app.post('/api/reminders', requireAuth, async (req, res, next) => {
     try {
       const hh = await currentHousehold(req.session.userId);
-      const { text, due_date, owner_user_id } = req.body || {};
+      const { text, due_date, owner_user_id, remind_offset_minutes } = req.body || {};
       if (!text) return res.status(400).json({ error: 'Falta el texto del recordatorio' });
-      await db.run('INSERT INTO reminders (household_id, owner_user_id, text, due_date, done) VALUES (?, ?, ?, ?, 0)', [
-        hh.id,
-        owner_user_id || null,
-        text,
-        due_date || null,
-      ]);
+      const offset =
+        remind_offset_minutes === '' || remind_offset_minutes === undefined || remind_offset_minutes === null
+          ? null
+          : Number(remind_offset_minutes);
+      if (offset !== null && (!Number.isFinite(offset) || !due_date)) {
+        return res.status(400).json({ error: 'Elegí fecha y hora si querés que te avise por WhatsApp' });
+      }
+      await db.run(
+        'INSERT INTO reminders (household_id, owner_user_id, text, due_date, done, remind_offset_minutes, notified) VALUES (?, ?, ?, ?, 0, ?, 0)',
+        [hh.id, owner_user_id || null, text, due_date || null, offset]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/meetings', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const { title, when_at, notes, owner_user_id, remind_offset_minutes } = req.body || {};
+      if (!title || !when_at) return res.status(400).json({ error: 'Faltan datos (título y fecha/hora)' });
+      const offset =
+        remind_offset_minutes === '' || remind_offset_minutes === undefined || remind_offset_minutes === null
+          ? null
+          : Number(remind_offset_minutes);
+      if (offset !== null && !Number.isFinite(offset)) {
+        return res.status(400).json({ error: 'Anticipación de aviso inválida' });
+      }
+      await db.run(
+        'INSERT INTO meetings (household_id, owner_user_id, title, when_at, notes, remind_offset_minutes, notified) VALUES (?, ?, ?, ?, ?, ?, 0)',
+        [hh.id, owner_user_id || null, title, when_at, notes || null, offset]
+      );
       res.json({ ok: true });
     } catch (err) {
       next(err);

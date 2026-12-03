@@ -56,6 +56,40 @@
       return `<span class="who" style="background:${c.bg}; color:${c.fg};">${member.initial}</span>`;
     }
 
+    // ---------- avisos por WhatsApp de reuniones/recordatorios ----------
+    const OFFSET_OPTIONS = [
+      { value: '', label: 'Sin aviso por WhatsApp' },
+      { value: '0', label: 'Al momento' },
+      { value: '10', label: '10 min antes' },
+      { value: '30', label: '30 min antes' },
+      { value: '60', label: '1 hora antes' },
+      { value: '1440', label: '1 día antes' },
+    ];
+    function offsetSelectHtml(id, me) {
+      if (!me.user.wsp_configured) {
+        return `<div class="note" style="margin:0;">${icon('smartphone', 14)} La carga por WhatsApp todavía no está activada para este panel.</div>`;
+      }
+      return `<select id="${id}">${OFFSET_OPTIONS.map((o) => `<option value="${o.value}">${o.label}</option>`).join('')}</select>`;
+    }
+    function offsetLabel(n) {
+      const found = OFFSET_OPTIONS.find((o) => o.value === String(n));
+      return found ? found.label.toLowerCase() : `${n} min antes`;
+    }
+    function avisoBadge(offsetMinutes) {
+      if (offsetMinutes === null || offsetMinutes === undefined) return '';
+      return ` · 🔔 aviso ${offsetLabel(offsetMinutes)}`;
+    }
+    function fmtDue(due) {
+      if (!due) return 'sin fecha';
+      if (due.includes('T')) {
+        const d = new Date(due);
+        if (!Number.isNaN(d.getTime())) {
+          return d.toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+        }
+      }
+      return due;
+    }
+
     async function getJSON(url) {
       const r = await fetch(url);
       if (r.status === 401) { location.href = '/'; throw new Error('no auth'); }
@@ -217,27 +251,84 @@
 
         <section class="grid2">
           <div class="card">
-            <div class="card-head"><h2>${iconBadge('calendar','sky',15)} Reuniones</h2><span class="sub">Próximas</span></div>
+            <div class="card-head">
+              <h2>${iconBadge('calendar','sky',15)} Reuniones</h2>
+              <div style="display:flex; align-items:center; gap:0.6rem;">
+                <span class="sub">Próximas</span>
+                <button type="button" class="iconbtn" id="btn-toggle-addmtg" title="Agregar reunión">${icon('plus',14)}</button>
+              </div>
+            </div>
+
+            <form id="form-addmtg" class="addform" hidden>
+              <div class="row2">
+                <div class="field"><label>Título</label><input type="text" id="mtg-titulo" required></div>
+                <div class="field"><label>Fecha y hora</label><input type="datetime-local" id="mtg-cuando" required></div>
+              </div>
+              <div class="row2">
+                <div class="field"><label>Notas (opcional)</label><input type="text" id="mtg-notas"></div>
+                <div class="field">
+                  <label>Quién</label>
+                  <select id="mtg-quien">
+                    <option value="">Compartido</option>
+                    ${dash.members.map((m) => `<option value="${m.id}">${m.display_name}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+              <div class="field"><label>Avisar por WhatsApp</label>${offsetSelectHtml('mtg-aviso', me)}</div>
+              <div class="errmsg" id="mtg-err"></div>
+              <div class="actions">
+                <button type="submit" class="btn">Guardar reunión</button>
+                <button type="button" class="btn ghost" id="btn-cancel-addmtg">Cancelar</button>
+              </div>
+            </form>
+
             ${dash.meetings
               .map((m) => {
                 const d = new Date(m.when_at);
                 return `
               <div class="ag-row">
                 <div class="ag-date">${d.toLocaleDateString('es-AR', { day: '2-digit', month: 'short' })}</div>
-                <div><div class="ag-title">${who(membersById[m.owner_user_id], m.owner_user_id)} ${m.title}</div><div class="ag-meta">${d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })} · ${m.notes || ''}</div></div>
+                <div><div class="ag-title">${who(membersById[m.owner_user_id], m.owner_user_id)} ${m.title}</div><div class="ag-meta">${d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })}${m.notes ? ' · ' + m.notes : ''}${avisoBadge(m.remind_offset_minutes)}</div></div>
               </div>`;
               })
               .join('') || '<div class="note">Sin reuniones cargadas.</div>'}
           </div>
 
           <div class="card">
-            <div class="card-head"><h2>${iconBadge('bell','violet',15)} Recordatorios</h2><span class="sub">Tocá para marcar hecho</span></div>
+            <div class="card-head">
+              <h2>${iconBadge('bell','violet',15)} Recordatorios</h2>
+              <div style="display:flex; align-items:center; gap:0.6rem;">
+                <span class="sub">Tocá para marcar hecho</span>
+                <button type="button" class="iconbtn" id="btn-toggle-addrem" title="Agregar recordatorio">${icon('plus',14)}</button>
+              </div>
+            </div>
+
+            <form id="form-addrem" class="addform" hidden>
+              <div class="field"><label>Texto</label><input type="text" id="rem-texto" required></div>
+              <div class="row2">
+                <div class="field"><label>Fecha y hora (opcional)</label><input type="datetime-local" id="rem-cuando"></div>
+                <div class="field">
+                  <label>Quién</label>
+                  <select id="rem-quien">
+                    <option value="">Compartido</option>
+                    ${dash.members.map((m) => `<option value="${m.id}">${m.display_name}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+              <div class="field"><label>Avisar por WhatsApp</label>${offsetSelectHtml('rem-aviso', me)}</div>
+              <div class="errmsg" id="rem-err"></div>
+              <div class="actions">
+                <button type="submit" class="btn">Guardar recordatorio</button>
+                <button type="button" class="btn ghost" id="btn-cancel-addrem">Cancelar</button>
+              </div>
+            </form>
+
             ${dash.reminders
               .map(
                 (r) => `
               <div class="rem-row ${r.done ? 'done' : ''}" data-id="${r.id}">
                 <div class="rem-box">${r.done ? icon('check',12) : ''}</div>
-                <div><div class="rem-text">${r.text}</div><div class="ag-meta">${who(membersById[r.owner_user_id], r.owner_user_id)} ${r.due_date || 'sin fecha'}</div></div>
+                <div><div class="rem-text">${r.text}</div><div class="ag-meta">${who(membersById[r.owner_user_id], r.owner_user_id)} ${fmtDue(r.due_date)}${avisoBadge(r.remind_offset_minutes)}</div></div>
               </div>`
               )
               .join('') || '<div class="note">Sin recordatorios.</div>'}
@@ -386,6 +477,91 @@
           load();
         } catch (ex) {
           movErr.textContent = ex.message;
+        }
+      });
+
+      // ---------- agregar reunión ----------
+      const formAddMtg = document.getElementById('form-addmtg');
+      const btnToggleAddMtg = document.getElementById('btn-toggle-addmtg');
+      const btnCancelAddMtg = document.getElementById('btn-cancel-addmtg');
+      const mtgErr = document.getElementById('mtg-err');
+
+      btnToggleAddMtg.addEventListener('click', () => {
+        formAddMtg.hidden = !formAddMtg.hidden;
+        if (!formAddMtg.hidden) document.getElementById('mtg-titulo').focus();
+      });
+      btnCancelAddMtg.addEventListener('click', () => {
+        formAddMtg.reset();
+        mtgErr.textContent = '';
+        formAddMtg.hidden = true;
+      });
+      formAddMtg.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        mtgErr.textContent = '';
+        const avisoEl = document.getElementById('mtg-aviso');
+        const payload = {
+          title: document.getElementById('mtg-titulo').value.trim(),
+          when_at: document.getElementById('mtg-cuando').value,
+          notes: document.getElementById('mtg-notas').value.trim(),
+          owner_user_id: document.getElementById('mtg-quien').value || null,
+          remind_offset_minutes: avisoEl ? avisoEl.value || null : null,
+        };
+        try {
+          const r = await fetch('/api/meetings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar la reunión');
+          load();
+        } catch (ex) {
+          mtgErr.textContent = ex.message;
+        }
+      });
+
+      // ---------- agregar recordatorio ----------
+      const formAddRem = document.getElementById('form-addrem');
+      const btnToggleAddRem = document.getElementById('btn-toggle-addrem');
+      const btnCancelAddRem = document.getElementById('btn-cancel-addrem');
+      const remErr = document.getElementById('rem-err');
+
+      btnToggleAddRem.addEventListener('click', () => {
+        formAddRem.hidden = !formAddRem.hidden;
+        if (!formAddRem.hidden) document.getElementById('rem-texto').focus();
+      });
+      btnCancelAddRem.addEventListener('click', () => {
+        formAddRem.reset();
+        remErr.textContent = '';
+        formAddRem.hidden = true;
+      });
+      formAddRem.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        remErr.textContent = '';
+        const avisoEl = document.getElementById('rem-aviso');
+        const cuando = document.getElementById('rem-cuando').value;
+        const aviso = avisoEl ? avisoEl.value : '';
+        if (aviso !== '' && !cuando) {
+          remErr.textContent = 'Elegí fecha y hora si querés que te avise por WhatsApp.';
+          return;
+        }
+        const payload = {
+          text: document.getElementById('rem-texto').value.trim(),
+          due_date: cuando || null,
+          owner_user_id: document.getElementById('rem-quien').value || null,
+          remind_offset_minutes: aviso || null,
+        };
+        try {
+          const r = await fetch('/api/reminders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar el recordatorio');
+          load();
+        } catch (ex) {
+          remErr.textContent = ex.message;
         }
       });
     }

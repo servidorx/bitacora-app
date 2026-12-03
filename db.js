@@ -73,7 +73,9 @@ const SCHEMA_SQLITE = `
     owner_user_id INTEGER REFERENCES users(id),
     title TEXT NOT NULL,
     when_at TEXT NOT NULL,
-    notes TEXT
+    notes TEXT,
+    remind_offset_minutes INTEGER,
+    notified INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS reminders (
@@ -82,7 +84,9 @@ const SCHEMA_SQLITE = `
     owner_user_id INTEGER REFERENCES users(id),
     text TEXT NOT NULL,
     due_date TEXT,
-    done INTEGER NOT NULL DEFAULT 0
+    done INTEGER NOT NULL DEFAULT 0,
+    remind_offset_minutes INTEGER,
+    notified INTEGER NOT NULL DEFAULT 0
   );
 `;
 
@@ -152,7 +156,9 @@ const SCHEMA_POSTGRES = `
     owner_user_id INTEGER REFERENCES users(id),
     title TEXT NOT NULL,
     when_at TEXT NOT NULL,
-    notes TEXT
+    notes TEXT,
+    remind_offset_minutes INTEGER,
+    notified INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS reminders (
@@ -161,9 +167,22 @@ const SCHEMA_POSTGRES = `
     owner_user_id INTEGER REFERENCES users(id),
     text TEXT NOT NULL,
     due_date TEXT,
-    done INTEGER NOT NULL DEFAULT 0
+    done INTEGER NOT NULL DEFAULT 0,
+    remind_offset_minutes INTEGER,
+    notified INTEGER NOT NULL DEFAULT 0
   );
 `;
+
+// Columnas agregadas después del diseño original de las tablas, en orden en
+// que se fueron sumando. Mismo formato para Postgres y SQLite.
+const SCHEMA_MIGRATIONS = [
+  ['users', 'phone TEXT'],
+  ['users', 'wsp_link_code TEXT'],
+  ['meetings', 'remind_offset_minutes INTEGER'],
+  ['meetings', 'notified INTEGER NOT NULL DEFAULT 0'],
+  ['reminders', 'remind_offset_minutes INTEGER'],
+  ['reminders', 'notified INTEGER NOT NULL DEFAULT 0'],
+];
 
 let impl;
 
@@ -187,10 +206,12 @@ if (usingPostgres) {
   impl = {
     async init() {
       await pool.query(SCHEMA_POSTGRES);
-      // Migración chica para el link con WhatsApp: agrega las columnas solo si
-      // todavía no existen, así es segura de correr contra la base ya en uso.
-      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT');
-      await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS wsp_link_code TEXT');
+      // Migraciones chicas: agregan columnas solo si todavía no existen, así es
+      // seguro correrlas contra una base ya en uso (vinculación con WhatsApp,
+      // y después, avisos configurables por WhatsApp en reuniones/recordatorios).
+      for (const [table, col] of SCHEMA_MIGRATIONS) {
+        await pool.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col}`);
+      }
     },
     async get(sql, params = []) {
       const r = await pool.query(toPgSql(sql), params);
@@ -219,9 +240,9 @@ if (usingPostgres) {
       sqliteDb.exec(SCHEMA_SQLITE);
       // Mismo propósito que en Postgres, pero SQLite no tiene "ADD COLUMN IF
       // NOT EXISTS" — se intenta y se ignora el error si ya existe.
-      for (const col of ['phone TEXT', 'wsp_link_code TEXT']) {
+      for (const [table, col] of SCHEMA_MIGRATIONS) {
         try {
-          sqliteDb.exec(`ALTER TABLE users ADD COLUMN ${col}`);
+          sqliteDb.exec(`ALTER TABLE ${table} ADD COLUMN ${col}`);
         } catch (err) {
           if (!/duplicate column name/i.test(err.message)) throw err;
         }
