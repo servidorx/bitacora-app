@@ -731,6 +731,62 @@ async function start() {
     }
   });
 
+  // ---------- administración puntual (uso manual, no hay botón en el panel) ----------
+  // Dos endpoints protegidos por un secreto compartido (variable de entorno
+  // INTERNAL_ADMIN_SECRET, nunca con sesión de usuario) para operaciones que
+  // todavía no tienen una pantalla propia: ver cuántas transacciones tiene
+  // cada hogar, y borrar las de uno puntual si alguien pide "empezar de
+  // cero". A propósito no hay nada parecido accesible por WhatsApp ni sin
+  // este secreto — borrar movimientos reales no debería poder dispararse
+  // por accidente desde un mensaje de texto.
+  function checkAdminSecret(req, res) {
+    const secret = process.env.INTERNAL_ADMIN_SECRET;
+    if (!secret || req.get('X-Admin-Secret') !== secret) {
+      res.status(401).json({ error: 'no autorizado' });
+      return false;
+    }
+    return true;
+  }
+
+  app.get('/api/internal/admin-preview', async (req, res, next) => {
+    if (!checkAdminSecret(req, res)) return;
+    try {
+      const households = await db.all('SELECT id, name, type FROM households ORDER BY id');
+      const out = [];
+      for (const h of households) {
+        const tx = await db.get('SELECT COUNT(*) AS c FROM transactions WHERE household_id = ?', [h.id]);
+        const members = await db.all(
+          `SELECT u.email FROM users u JOIN household_members m ON m.user_id = u.id WHERE m.household_id = ?`,
+          [h.id]
+        );
+        out.push({
+          household_id: h.id,
+          name: h.name,
+          type: h.type,
+          tx_count: Number(tx.c),
+          members: members.map((m) => m.email),
+        });
+      }
+      res.json({ households: out });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/internal/reset-transactions', express.json(), async (req, res, next) => {
+    if (!checkAdminSecret(req, res)) return;
+    try {
+      const householdId = Number(req.body && req.body.household_id);
+      if (!householdId) return res.status(400).json({ error: 'falta household_id' });
+      const before = await db.get('SELECT COUNT(*) AS c FROM transactions WHERE household_id = ?', [householdId]);
+      await db.run('DELETE FROM transactions WHERE household_id = ?', [householdId]);
+      await db.run('UPDATE accounts SET balance = 0 WHERE household_id = ?', [householdId]);
+      res.json({ ok: true, household_id: householdId, deleted: Number(before.c) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // ---------- panel ----------
 
   app.get('/api/dashboard', requireAuth, async (req, res, next) => {
