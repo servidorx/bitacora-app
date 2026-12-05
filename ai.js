@@ -9,7 +9,7 @@
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
 // Haiku: el modelo más chico y barato de Claude, de sobra para clasificar un
 // mensaje corto o resumir unos números — no hace falta algo más caro acá.
-const MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-4-5-20251001';
+const MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
 function configured() {
