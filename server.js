@@ -787,6 +787,55 @@ async function start() {
     }
   });
 
+  app.post('/api/internal/set-household-type', express.json(), async (req, res, next) => {
+    if (!checkAdminSecret(req, res)) return;
+    try {
+      const householdId = Number(req.body && req.body.household_id);
+      const type = req.body && req.body.type;
+      if (!householdId || !['individual', 'pareja'].includes(type)) {
+        return res.status(400).json({ error: 'faltan household_id o type válido (individual|pareja)' });
+      }
+      await db.run('UPDATE households SET type = ? WHERE id = ?', [type, householdId]);
+      res.json({ ok: true, household_id: householdId, type });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Borra un hogar completo (transacciones, cuentas, tarjetas, reuniones,
+  // recordatorios y su membresía) y, de paso, cualquier usuario que se quede
+  // sin ningún hogar después de eso — pensado para limpiar el hogar de
+  // ejemplo que queda sembrado automáticamente la primera vez que arranca el
+  // servidor (seedIfEmpty), nunca para un hogar con gente real sin confirmar
+  // antes cuál es.
+  app.post('/api/internal/delete-household', express.json(), async (req, res, next) => {
+    if (!checkAdminSecret(req, res)) return;
+    try {
+      const householdId = Number(req.body && req.body.household_id);
+      if (!householdId) return res.status(400).json({ error: 'falta household_id' });
+      const members = await db.all('SELECT user_id FROM household_members WHERE household_id = ?', [householdId]);
+      const deleted = {};
+      for (const table of ['transactions', 'accounts', 'cards', 'meetings', 'reminders']) {
+        const c = await db.get(`SELECT COUNT(*) AS c FROM ${table} WHERE household_id = ?`, [householdId]);
+        deleted[table] = Number(c.c);
+        await db.run(`DELETE FROM ${table} WHERE household_id = ?`, [householdId]);
+      }
+      await db.run('DELETE FROM household_members WHERE household_id = ?', [householdId]);
+      await db.run('DELETE FROM households WHERE id = ?', [householdId]);
+      let deletedUsers = 0;
+      for (const m of members) {
+        const other = await db.get('SELECT COUNT(*) AS c FROM household_members WHERE user_id = ?', [m.user_id]);
+        if (Number(other.c) === 0) {
+          await db.run('DELETE FROM users WHERE id = ?', [m.user_id]);
+          deletedUsers++;
+        }
+      }
+      res.json({ ok: true, household_id: householdId, deleted, deletedUsers });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // ---------- panel ----------
 
   app.get('/api/dashboard', requireAuth, async (req, res, next) => {
