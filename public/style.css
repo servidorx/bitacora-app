@@ -216,6 +216,8 @@ a { color: var(--accent-2); }
 .cat-track { background: var(--surface-3); border-radius: 999px; height: 0.45rem; overflow: hidden; }
 .cat-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #7c3aed, #0891b2); }
 .cat-row .cv { text-align: right; color: var(--ink-faint); font-size: 0.76rem; font-variant-numeric: tabular-nums; }
+.cat-row.budget { grid-template-columns: 8.5rem 1fr 6.4rem; }
+.cat-row.budget .cv { font-size: 0.7rem; white-space: nowrap; }
 
 .card-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.8rem; margin-top: 0.2rem; }
 @media (max-width: 760px) { .card-grid { grid-template-columns: 1fr; } }
@@ -238,6 +240,11 @@ a { color: var(--accent-2); }
 }
 .rem-row.done .rem-box { background: var(--good); border-color: var(--good); }
 .rem-row.done .rem-text { color: var(--ink-faint); text-decoration: line-through; }
+
+.rec-row { display: flex; align-items: flex-start; gap: 0.65rem; padding: 0.55rem 0; border-bottom: 1px solid var(--line); font-size: 0.86rem; cursor: pointer; }
+.rec-row:last-child { border-bottom: none; }
+.rec-row:hover .rem-text { color: var(--critical); }
+.rec-row .rem-box { background: var(--b-rose-bg); border-color: transparent; color: var(--b-rose-fg); }
 
 .note { font-size: 0.78rem; color: var(--ink-faint); margin-top: 0.9rem; line-height: 1.55; display: flex; align-items: center; gap: 0.4rem; }
 
@@ -297,7 +304,7 @@ a { color: var(--accent-2); }
 .btn.ghost:hover { background: var(--surface-2); filter: none; }
 .btn:active, .iconbtn:active { transform: scale(0.97); }
 
-.rem-row, .acc-row, .mov-row, .ag-row, .cc-row, .cat-row {
+.rem-row, .rec-row, .acc-row, .mov-row, .ag-row, .cc-row, .cat-row {
   transition: background-color 0.15s ease;
 }
 
@@ -316,7 +323,7 @@ a { color: var(--accent-2); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .card, .btn, .iconbtn, .segbtn button, .rem-row, .acc-row, .mov-row, .ag-row, .cc-row, .cat-row, #root > * {
+  .card, .btn, .iconbtn, .segbtn button, .rem-row, .rec-row, .acc-row, .mov-row, .ag-row, .cc-row, .cat-row, #root > * {
     transition: none !important;
     animation: none !important;
     transform: none !important;

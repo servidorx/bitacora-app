@@ -88,6 +88,35 @@ const SCHEMA_SQLITE = `
     remind_offset_minutes INTEGER,
     notified INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS budgets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    category TEXT NOT NULL,
+    monthly_limit REAL NOT NULL,
+    UNIQUE (household_id, category)
+  );
+
+  CREATE TABLE IF NOT EXISTS recurring_expenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    owner_user_id INTEGER REFERENCES users(id),
+    description TEXT NOT NULL,
+    category TEXT NOT NULL,
+    amount REAL NOT NULL,
+    day_of_month INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    last_notified_month TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS net_worth_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    month_key TEXT NOT NULL,
+    patrimonio REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (household_id, month_key)
+  );
 `;
 
 // Misma forma que la de SQLite, en dialecto Postgres: SERIAL en vez de
@@ -170,6 +199,35 @@ const SCHEMA_POSTGRES = `
     done INTEGER NOT NULL DEFAULT 0,
     remind_offset_minutes INTEGER,
     notified INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS budgets (
+    id SERIAL PRIMARY KEY,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    category TEXT NOT NULL,
+    monthly_limit DOUBLE PRECISION NOT NULL,
+    UNIQUE (household_id, category)
+  );
+
+  CREATE TABLE IF NOT EXISTS recurring_expenses (
+    id SERIAL PRIMARY KEY,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    owner_user_id INTEGER REFERENCES users(id),
+    description TEXT NOT NULL,
+    category TEXT NOT NULL,
+    amount DOUBLE PRECISION NOT NULL,
+    day_of_month INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    last_notified_month TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS net_worth_snapshots (
+    id SERIAL PRIMARY KEY,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    month_key TEXT NOT NULL,
+    patrimonio DOUBLE PRECISION NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (household_id, month_key)
   );
 `;
 

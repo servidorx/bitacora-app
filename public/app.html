@@ -43,6 +43,7 @@
       const v = Math.round(n);
       return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-AR');
     }
+    const BUDGET_CATEGORIES = ['Vivienda', 'Supermercado', 'Transporte', 'Salud', 'Servicios', 'Ocio', 'Otros'];
     const PERSON_COLORS = [
       { bg: 'var(--p-a-soft)', fg: 'var(--p-a)' },
       { bg: 'var(--p-b-soft)', fg: 'var(--p-b)' },
@@ -263,6 +264,135 @@
               )
               .join('') || '<div class="note">Sin tarjetas cargadas.</div>'}
           </div>
+        </section>
+
+        <section class="grid2">
+          <div class="card">
+            <div class="card-head">
+              <h2>${iconBadge('target','amber',15)} Presupuestos</h2>
+              <div style="display:flex; align-items:center; gap:0.6rem;">
+                <span class="sub">Por categoría, este mes</span>
+                <button type="button" class="iconbtn" id="btn-toggle-addbudget" title="Agregar presupuesto">${icon('plus',14)}</button>
+              </div>
+            </div>
+
+            <form id="form-addbudget" class="addform" hidden>
+              <div class="row2">
+                <div class="field">
+                  <label>Categoría</label>
+                  <select id="budget-categoria">
+                    ${BUDGET_CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field"><label>Tope mensual</label><input type="number" id="budget-limit" min="0" step="1" required></div>
+              </div>
+              <div class="note" style="margin-top:0;">Para borrar un tope ya cargado, volvé a guardarlo con el monto en 0.</div>
+              <div class="errmsg" id="budget-err"></div>
+              <div class="actions">
+                <button type="submit" class="btn">Guardar presupuesto</button>
+                <button type="button" class="btn ghost" id="btn-cancel-addbudget">Cancelar</button>
+              </div>
+            </form>
+
+            ${dash.budgets
+              .map((b) => {
+                const pct = Math.min(100, Math.round((b.spent / b.monthly_limit) * 100));
+                const over = b.spent > b.monthly_limit;
+                return `
+              <div class="cat-row budget">
+                <span class="cn">${b.category}</span>
+                <div class="cat-track"><div class="cat-fill" style="width:${pct}%;${over ? ' background:var(--critical);' : ''}"></div></div>
+                <span class="cv">${money(b.spent)} / ${money(b.monthly_limit)}</span>
+              </div>`;
+              })
+              .join('') || '<div class="note">Todavía no pusiste ningún tope.</div>'}
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>${iconBadge('handshake','sky',15)} Reparto de gastos</h2><span class="sub">Este mes</span></div>
+            ${dash.members.length < 2
+              ? '<div class="note">Cuando se sume alguien más a este hogar, acá vas a ver quién le debe a quién.</div>'
+              : dash.settle_up.length > 0
+              ? dash.settle_up
+                  .map(
+                    (s) => `
+              <div class="ag-row">
+                <div class="ag-date">${iconBadge('handshake', 'sky', 14)}</div>
+                <div><div class="ag-title">${s.from_name} le debe a ${s.to_name}</div><div class="ag-meta">${money(s.amount)}</div></div>
+              </div>`
+                  )
+                  .join('')
+              : `<div class="note">${icon('check', 14)} Están a mano este mes.</div>`}
+          </div>
+        </section>
+
+        <section class="card full">
+          <div class="card-head"><h2>${iconBadge('trending-up','mint',15)} Patrimonio en el tiempo</h2><span class="sub">Fin de cada mes</span></div>
+          ${(() => {
+            const hist = dash.net_worth_history;
+            if (hist.length === 0) return '<div class="note">Todavía no hay historial — se va armando mes a mes.</div>';
+            const max = Math.max(1, ...hist.map((n) => n.patrimonio));
+            const min = Math.min(0, ...hist.map((n) => n.patrimonio));
+            const range = max - min || 1;
+            return `<div style="display:flex; align-items:flex-end; gap:0.8rem; height:8rem;">
+              ${hist
+                .map((n) => {
+                  const h = Math.max(6, Math.round(((n.patrimonio - min) / range) * 100));
+                  const [y, m] = n.month_key.split('-');
+                  return `<div style="flex:1; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; height:100%; gap:0.35rem;">
+                    <div style="width:100%; max-width:2.2rem; height:${h}%; border-radius:0.4rem 0.4rem 0 0; background:linear-gradient(180deg,#0891b2,#7c3aed);" title="${money(n.patrimonio)}"></div>
+                    <span style="font-size:0.68rem; color:var(--ink-faint);">${m}/${y.slice(2)}</span>
+                  </div>`;
+                })
+                .join('')}
+            </div>`;
+          })()}
+        </section>
+
+        <section class="card full">
+          <div class="card-head">
+            <h2>${iconBadge('repeat-2','rose',15)} Gastos recurrentes</h2>
+            <div style="display:flex; align-items:center; gap:0.6rem;">
+              <span class="sub">Tocá para desactivar</span>
+              <button type="button" class="iconbtn" id="btn-toggle-addrec" title="Agregar gasto recurrente">${icon('plus',14)}</button>
+            </div>
+          </div>
+
+          <form id="form-addrec" class="addform" hidden>
+            <div class="row2">
+              <div class="field"><label>Descripción</label><input type="text" id="rec-desc" required></div>
+              <div class="field"><label>Monto</label><input type="number" id="rec-monto" min="0" step="1" required></div>
+            </div>
+            <div class="row2">
+              <div class="field">
+                <label>Categoría</label>
+                <select id="rec-categoria">${BUDGET_CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join('')}</select>
+              </div>
+              <div class="field"><label>Día del mes (1 a 28)</label><input type="number" id="rec-dia" min="1" max="28" required></div>
+            </div>
+            <div class="field">
+              <label>Quién</label>
+              <select id="rec-quien">
+                <option value="">Compartido</option>
+                ${dash.members.map((m) => `<option value="${m.id}">${m.display_name}</option>`).join('')}
+              </select>
+            </div>
+            <div class="errmsg" id="rec-err"></div>
+            <div class="actions">
+              <button type="submit" class="btn">Guardar</button>
+              <button type="button" class="btn ghost" id="btn-cancel-addrec">Cancelar</button>
+            </div>
+          </form>
+
+          ${dash.recurring
+            .map(
+              (r) => `
+            <div class="rec-row" data-id="${r.id}" title="Tocá para desactivar">
+              <div class="rem-box">${icon('repeat-2', 12)}</div>
+              <div><div class="rem-text">${who(membersById[r.owner_user_id], r.owner_user_id)} ${r.description} · ${money(r.amount)}</div><div class="ag-meta">Categoría ${r.category} · próximo vencimiento ${r.next_due_date}</div></div>
+            </div>`
+            )
+            .join('') || '<div class="note">Sin gastos recurrentes cargados.</div>'}
         </section>
 
         <section class="grid2">
@@ -579,6 +709,87 @@
         } catch (ex) {
           remErr.textContent = ex.message;
         }
+      });
+
+      // ---------- agregar presupuesto ----------
+      const formAddBudget = document.getElementById('form-addbudget');
+      const btnToggleAddBudget = document.getElementById('btn-toggle-addbudget');
+      const btnCancelAddBudget = document.getElementById('btn-cancel-addbudget');
+      const budgetErr = document.getElementById('budget-err');
+
+      btnToggleAddBudget.addEventListener('click', () => {
+        formAddBudget.hidden = !formAddBudget.hidden;
+      });
+      btnCancelAddBudget.addEventListener('click', () => {
+        formAddBudget.reset();
+        budgetErr.textContent = '';
+        formAddBudget.hidden = true;
+      });
+      formAddBudget.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        budgetErr.textContent = '';
+        const payload = {
+          category: document.getElementById('budget-categoria').value,
+          monthly_limit: document.getElementById('budget-limit').value,
+        };
+        try {
+          const r = await fetch('/api/budgets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar el presupuesto');
+          load();
+        } catch (ex) {
+          budgetErr.textContent = ex.message;
+        }
+      });
+
+      // ---------- agregar gasto recurrente ----------
+      const formAddRec = document.getElementById('form-addrec');
+      const btnToggleAddRec = document.getElementById('btn-toggle-addrec');
+      const btnCancelAddRec = document.getElementById('btn-cancel-addrec');
+      const recErr = document.getElementById('rec-err');
+
+      btnToggleAddRec.addEventListener('click', () => {
+        formAddRec.hidden = !formAddRec.hidden;
+        if (!formAddRec.hidden) document.getElementById('rec-desc').focus();
+      });
+      btnCancelAddRec.addEventListener('click', () => {
+        formAddRec.reset();
+        recErr.textContent = '';
+        formAddRec.hidden = true;
+      });
+      formAddRec.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        recErr.textContent = '';
+        const payload = {
+          description: document.getElementById('rec-desc').value.trim(),
+          amount: document.getElementById('rec-monto').value,
+          category: document.getElementById('rec-categoria').value,
+          day_of_month: document.getElementById('rec-dia').value,
+          owner_user_id: document.getElementById('rec-quien').value || null,
+        };
+        try {
+          const r = await fetch('/api/recurring', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar el gasto recurrente');
+          load();
+        } catch (ex) {
+          recErr.textContent = ex.message;
+        }
+      });
+
+      root.querySelectorAll('.rec-row').forEach((row) => {
+        row.addEventListener('click', async () => {
+          await fetch(`/api/recurring/${row.dataset.id}/toggle`, { method: 'POST' });
+          load();
+        });
       });
     }
 

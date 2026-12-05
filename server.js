@@ -7,7 +7,7 @@ const db = require('./db');
 const wsp = require('./wsp');
 const ai = require('./ai');
 const { parseMessage } = require('./wsp-parser');
-const { aiParseMessage } = require('./ai-parser');
+const { aiParseMessage, CATEGORIAS } = require('./ai-parser');
 
 const inProd = db.usingPostgres;
 
@@ -47,6 +47,21 @@ function formatWhenAR(d) {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+// Próxima fecha (ISO, AAAA-MM-DD) en que cae un día del mes dado, pensado en
+// hora de Argentina — mismo criterio que ya se usaba para las tarjetas, pero
+// como función compartida para poder reusarlo con gastos recurrentes.
+function nextMonthlyOccurrence(dayOfMonth, now = new Date()) {
+  const artNow = new Date(now.getTime() - 3 * 3600 * 1000);
+  let d = new Date(Date.UTC(artNow.getUTCFullYear(), artNow.getUTCMonth(), dayOfMonth));
+  if (d < artNow) d = new Date(Date.UTC(artNow.getUTCFullYear(), artNow.getUTCMonth() + 1, dayOfMonth));
+  return d.toISOString().slice(0, 10);
+}
+
+function monthKeyOf(now = new Date()) {
+  const artNow = new Date(now.getTime() - 3 * 3600 * 1000);
+  return artNow.toISOString().slice(0, 7);
 }
 
 async function phonesForNotify(householdId, ownerUserId) {
@@ -134,6 +149,57 @@ async function checkReminders() {
   }
 
   if (sent > 0) console.log(`[recordatorios] chequeo terminado: ${sent} aviso(s) procesado(s).`);
+  return { sent };
+}
+
+// Guarda, como mucho una vez por mes y por hogar, una foto del patrimonio de
+// ese momento — así el panel puede mostrar un gráfico de cómo viene variando
+// en el tiempo sin tener que recalcular nada hacia atrás. No depende de que
+// WhatsApp esté configurado: es solo lectura de cuentas + un INSERT.
+async function snapshotNetWorth() {
+  const monthKey = monthKeyOf();
+  const households = await db.all('SELECT id FROM households');
+  let taken = 0;
+  for (const h of households) {
+    const existing = await db.get('SELECT 1 FROM net_worth_snapshots WHERE household_id = ? AND month_key = ?', [
+      h.id,
+      monthKey,
+    ]);
+    if (existing) continue;
+    const accounts = await db.all('SELECT balance FROM accounts WHERE household_id = ?', [h.id]);
+    const patrimonio = accounts.reduce((s, a) => s + Number(a.balance), 0);
+    await db.run(
+      'INSERT INTO net_worth_snapshots (household_id, month_key, patrimonio, created_at) VALUES (?, ?, ?, ?)',
+      [h.id, monthKey, patrimonio, new Date().toISOString()]
+    );
+    taken += 1;
+  }
+  return { taken };
+}
+
+// Avisa por WhatsApp unos días antes de que caiga un gasto recurrente (no lo
+// carga solo como transacción: el monto puede variar mes a mes, así que solo
+// recuerda). Como mucho un aviso por gasto y por mes, usando
+// last_notified_month como marca — igual que insight_at para los insights.
+const RECURRING_REMIND_DAYS_BEFORE = 3;
+async function checkRecurringExpenses() {
+  if (!wsp.configured()) return { skipped: true };
+  const monthKey = monthKeyOf();
+  const items = await db.all('SELECT * FROM recurring_expenses WHERE active = 1');
+  let sent = 0;
+  for (const it of items) {
+    if (it.last_notified_month === monthKey) continue;
+    const dueDate = nextMonthlyOccurrence(it.day_of_month);
+    const daysLeft = Math.ceil((new Date(dueDate) - new Date(new Date().toISOString().slice(0, 10))) / 86400000);
+    if (daysLeft > RECURRING_REMIND_DAYS_BEFORE || daysLeft < 0) continue;
+    await notifyHousehold(
+      it.household_id,
+      it.owner_user_id,
+      `📌 Gasto recurrente: ${it.description} (${money(Number(it.amount))}) vence el ${dueDate}.`
+    );
+    await db.run('UPDATE recurring_expenses SET last_notified_month = ? WHERE id = ?', [monthKey, it.id]);
+    sent += 1;
+  }
   return { sent };
 }
 
@@ -512,10 +578,14 @@ async function start() {
   setTimeout(() => {
     checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo inicial:', err));
     runDailyInsights().catch((err) => console.error('[ai] error en el chequeo inicial de insights:', err));
+    snapshotNetWorth().catch((err) => console.error('[patrimonio] error en la foto inicial:', err));
+    checkRecurringExpenses().catch((err) => console.error('[recurrentes] error en el chequeo inicial:', err));
   }, 15 * 1000).unref();
   setInterval(() => {
     checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo periódico:', err));
     runDailyInsights().catch((err) => console.error('[ai] error en el chequeo periódico de insights:', err));
+    snapshotNetWorth().catch((err) => console.error('[patrimonio] error en la foto periódica:', err));
+    checkRecurringExpenses().catch((err) => console.error('[recurrentes] error en el chequeo periódico:', err));
   }, 10 * 60 * 1000).unref();
 
   if (inProd) {
@@ -724,7 +794,9 @@ async function start() {
     try {
       const result = await checkReminders();
       const insights = await runDailyInsights();
-      res.json({ ok: true, ...result, insights });
+      const patrimonio = await snapshotNetWorth();
+      const recurrentes = await checkRecurringExpenses();
+      res.json({ ok: true, ...result, insights, patrimonio, recurrentes });
     } catch (err) {
       console.error('[recordatorios] error en chequeo disparado externamente:', err);
       res.status(500).json({ error: 'error interno' });
@@ -918,6 +990,79 @@ async function start() {
         hh.id,
       ]);
 
+      // ---- presupuestos por categoría (gastado este mes vs. tope) ----
+      const monthPrefix = monthKeyOf();
+      const gastoEsteMesPorCategoria = {};
+      for (const t of txs) {
+        if (Number(t.amount) >= 0 || !String(t.occurred_at).startsWith(monthPrefix)) continue;
+        gastoEsteMesPorCategoria[t.category] = (gastoEsteMesPorCategoria[t.category] || 0) + -Number(t.amount);
+      }
+      const budgetsRaw = await db.all('SELECT category, monthly_limit FROM budgets WHERE household_id = ?', [hh.id]);
+      const budgets = budgetsRaw.map((b) => ({
+        category: b.category,
+        monthly_limit: Number(b.monthly_limit),
+        spent: gastoEsteMesPorCategoria[b.category] || 0,
+      }));
+
+      // ---- reparto de gastos del mes entre miembros (solo si hay 2+) ----
+      let settleUp = [];
+      if (members.length >= 2) {
+        const gastoPorMiembro = {};
+        for (const m of members) gastoPorMiembro[m.id] = 0;
+        for (const t of txs) {
+          if (Number(t.amount) >= 0 || !String(t.occurred_at).startsWith(monthPrefix)) continue;
+          if (!t.owner_user_id || !(t.owner_user_id in gastoPorMiembro)) continue;
+          gastoPorMiembro[t.owner_user_id] += -Number(t.amount);
+        }
+        const totalGastoPersonal = Object.values(gastoPorMiembro).reduce((s, v) => s + v, 0);
+        const fairShare = totalGastoPersonal / members.length;
+        const balances = members.map((m) => ({
+          user_id: m.id,
+          display_name: m.display_name,
+          balance: gastoPorMiembro[m.id] - fairShare, // + le deben, - debe
+        }));
+        const deudores = balances.filter((b) => b.balance < -0.5).sort((a, b) => a.balance - b.balance);
+        const acreedores = balances.filter((b) => b.balance > 0.5).sort((a, b) => b.balance - a.balance);
+        let i = 0;
+        let j = 0;
+        while (i < deudores.length && j < acreedores.length) {
+          const monto = Math.min(-deudores[i].balance, acreedores[j].balance);
+          if (monto > 0.5) {
+            settleUp.push({
+              from_user_id: deudores[i].user_id,
+              from_name: deudores[i].display_name,
+              to_user_id: acreedores[j].user_id,
+              to_name: acreedores[j].display_name,
+              amount: Math.round(monto),
+            });
+          }
+          deudores[i].balance += monto;
+          acreedores[j].balance -= monto;
+          if (Math.abs(deudores[i].balance) < 1) i += 1;
+          if (Math.abs(acreedores[j].balance) < 1) j += 1;
+        }
+      }
+
+      // ---- patrimonio en el tiempo ----
+      const netWorthHistory = await db.all(
+        'SELECT month_key, patrimonio FROM net_worth_snapshots WHERE household_id = ? ORDER BY month_key ASC LIMIT 24',
+        [hh.id]
+      );
+
+      // ---- gastos recurrentes ----
+      const recurringRaw = await db.all(
+        'SELECT * FROM recurring_expenses WHERE household_id = ? AND active = 1 ORDER BY day_of_month ASC',
+        [hh.id]
+      );
+      const recurring = recurringRaw.map((r) => ({
+        id: r.id,
+        description: r.description,
+        category: r.category,
+        amount: Number(r.amount),
+        day_of_month: r.day_of_month,
+        next_due_date: nextMonthlyOccurrence(r.day_of_month),
+      }));
+
       res.json({
         household: { id: hh.id, name: hh.name, type: hh.type, invite_code: hh.invite_code },
         members,
@@ -933,7 +1078,81 @@ async function start() {
           ? { text: hh.insight_text, alert: hh.insight_alert || null, generated_at: hh.insight_at }
           : null,
         ai_configured: ai.configured(),
+        budgets,
+        settle_up: settleUp,
+        net_worth_history: netWorthHistory.map((r) => ({ month_key: r.month_key, patrimonio: Number(r.patrimonio) })),
+        recurring,
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Crea o actualiza el tope mensual de una categoría (upsert manual: no
+  // todos los backends que soporta db.js tienen el mismo "ON CONFLICT", así
+  // que se resuelve con un SELECT + INSERT/UPDATE). Con monthly_limit vacío
+  // o 0 se borra el tope de esa categoría en vez de guardar un límite inútil.
+  app.post('/api/budgets', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const { category, monthly_limit } = req.body || {};
+      if (!category || !CATEGORIAS.includes(category)) {
+        return res.status(400).json({ error: 'categoría inválida' });
+      }
+      const existing = await db.get('SELECT id FROM budgets WHERE household_id = ? AND category = ?', [
+        hh.id,
+        category,
+      ]);
+      const limit = Number(monthly_limit);
+      if (!limit || limit <= 0) {
+        if (existing) await db.run('DELETE FROM budgets WHERE id = ?', [existing.id]);
+        return res.json({ ok: true, removed: true });
+      }
+      if (existing) {
+        await db.run('UPDATE budgets SET monthly_limit = ? WHERE id = ?', [limit, existing.id]);
+      } else {
+        await db.run('INSERT INTO budgets (household_id, category, monthly_limit) VALUES (?, ?, ?)', [
+          hh.id,
+          category,
+          limit,
+        ]);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/recurring', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const { description, category, amount, day_of_month, owner_user_id } = req.body || {};
+      const day = Number(day_of_month);
+      const amt = Number(amount);
+      if (!description || !amt || amt <= 0 || !day || day < 1 || day > 28) {
+        return res.status(400).json({ error: 'faltan datos o day_of_month fuera de 1-28' });
+      }
+      await db.run(
+        `INSERT INTO recurring_expenses (household_id, owner_user_id, description, category, amount, day_of_month, active)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`,
+        [hh.id, owner_user_id || null, description, CATEGORIAS.includes(category) ? category : 'Otros', amt, day]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/recurring/:id/toggle', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const row = await db.get('SELECT * FROM recurring_expenses WHERE id = ? AND household_id = ?', [
+        req.params.id,
+        hh.id,
+      ]);
+      if (!row) return res.status(404).json({ error: 'no encontrado' });
+      await db.run('UPDATE recurring_expenses SET active = ? WHERE id = ?', [row.active ? 0 : 1, row.id]);
+      res.json({ ok: true });
     } catch (err) {
       next(err);
     }
