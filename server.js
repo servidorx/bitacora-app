@@ -756,15 +756,19 @@ async function start() {
       for (const h of households) {
         const tx = await db.get('SELECT COUNT(*) AS c FROM transactions WHERE household_id = ?', [h.id]);
         const members = await db.all(
-          `SELECT u.email FROM users u JOIN household_members m ON m.user_id = u.id WHERE m.household_id = ?`,
+          `SELECT u.id, u.email FROM users u JOIN household_members m ON m.user_id = u.id WHERE m.household_id = ?`,
           [h.id]
         );
+        const accounts = await db.all('SELECT id, name, owner_user_id, balance FROM accounts WHERE household_id = ?', [
+          h.id,
+        ]);
         out.push({
           household_id: h.id,
           name: h.name,
           type: h.type,
           tx_count: Number(tx.c),
-          members: members.map((m) => m.email),
+          members: members.map((m) => ({ id: m.id, email: m.email })),
+          accounts,
         });
       }
       res.json({ households: out });
@@ -782,6 +786,52 @@ async function start() {
       await db.run('DELETE FROM transactions WHERE household_id = ?', [householdId]);
       await db.run('UPDATE accounts SET balance = 0 WHERE household_id = ?', [householdId]);
       res.json({ ok: true, household_id: householdId, deleted: Number(before.c) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Carga manual de un lote de movimientos históricos (por ejemplo, un
+  // detalle que alguien pasó por fuera de la app) directo a una cuenta de un
+  // hogar puntual — a propósito separado del parseo por IA de WhatsApp,
+  // porque acá cada monto/categoría/descripción viene dado tal cual, sin que
+  // ningún modelo tenga que adivinar nada.
+  app.post('/api/internal/bulk-insert-transactions', express.json({ limit: '2mb' }), async (req, res, next) => {
+    if (!checkAdminSecret(req, res)) return;
+    try {
+      const householdId = Number(req.body && req.body.household_id);
+      const accountId = Number(req.body && req.body.account_id);
+      const ownerUserId = Number(req.body && req.body.owner_user_id);
+      const items = Array.isArray(req.body && req.body.items) ? req.body.items : null;
+      if (!householdId || !accountId || !ownerUserId || !items || items.length === 0) {
+        return res
+          .status(400)
+          .json({ error: 'faltan household_id, account_id, owner_user_id o items[] (con amount/category/description)' });
+      }
+      // Se valida el lote entero ANTES de insertar nada: así un monto
+      // inválido en el item 15 no deja los primeros 14 ya cargados sin que
+      // el resto haya entrado — o entra todo el lote, o no entra nada.
+      for (const it of items) {
+        const amount = Number(it.amount);
+        if (!Number.isFinite(amount) || amount === 0) {
+          return res.status(400).json({ error: `monto inválido en item: ${JSON.stringify(it)}` });
+        }
+      }
+      let total = 0;
+      const now = new Date().toISOString();
+      for (const it of items) {
+        const amount = Number(it.amount);
+        const occurredAt = it.occurred_at || now.slice(0, 10);
+        await db.run(
+          `INSERT INTO transactions (household_id, account_id, owner_user_id, amount, category, description, occurred_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [householdId, accountId, ownerUserId, amount, it.category || 'Otros', it.description || '', occurredAt, now]
+        );
+        total += amount;
+      }
+      await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [total, accountId]);
+      const account = await db.get('SELECT id, name, balance FROM accounts WHERE id = ?', [accountId]);
+      res.json({ ok: true, inserted: items.length, total, account });
     } catch (err) {
       next(err);
     }
