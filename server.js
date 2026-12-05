@@ -203,6 +203,80 @@ async function checkRecurringExpenses() {
   return { sent };
 }
 
+// Si ese gasto hizo que la categoría se pase del presupuesto cargado para
+// este mes, avisa a todo el hogar por WhatsApp — una sola vez por mes y por
+// categoría (se marca en "alerted_month"), para no repetir el aviso con cada
+// gasto siguiente. Se llama desde los tres lugares donde puede nacer un
+// gasto: el parser con IA, el parser de reglas fijas, y la carga manual
+// desde el panel.
+async function checkBudgetAlert(hh, category) {
+  const budget = await db.get('SELECT * FROM budgets WHERE household_id = ? AND category = ?', [hh.id, category]);
+  if (!budget || !(Number(budget.monthly_limit) > 0)) return;
+  const monthKey = monthKeyOf();
+  if (budget.alerted_month === monthKey) return;
+
+  const txs = await db.all(
+    `SELECT amount FROM transactions WHERE household_id = ? AND category = ? AND amount < 0 AND occurred_at >= ?`,
+    [hh.id, category, monthKey + '-01']
+  );
+  const spent = txs.reduce((s, t) => s + -Number(t.amount), 0);
+  const limit = Number(budget.monthly_limit);
+  if (spent <= limit) return;
+
+  await db.run('UPDATE budgets SET alerted_month = ? WHERE id = ?', [monthKey, budget.id]);
+  await notifyHousehold(
+    hh.id,
+    null,
+    `⚠️ Te pasaste del presupuesto de ${category}: llevás ${money(spent)} de un tope de ${money(limit)} este mes.`
+  );
+}
+
+// ---------- memoria corta de la charla por WhatsApp ----------
+// Guarda los últimos mensajes de cada usuario (propios y del bot) solo para
+// darle contexto a la IA entre mensajes seguidos — no es un historial
+// completo ni se muestra en ningún lado, se poda solo. No bloquea nunca el
+// flujo principal: si falla, se registra en consola y listo.
+const WSP_HISTORY_TURNS = 6; // 3 idas y vueltas
+
+async function recentWspHistory(userId) {
+  const rows = await db.all('SELECT role, content FROM wsp_messages WHERE user_id = ? ORDER BY id DESC LIMIT ?', [
+    userId,
+    WSP_HISTORY_TURNS,
+  ]);
+  return rows.reverse().map((r) => ({ role: r.role, content: r.content }));
+}
+
+async function logWspTurn(userId, role, content) {
+  if (!content) return;
+  try {
+    await db.run('INSERT INTO wsp_messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)', [
+      userId,
+      role,
+      String(content).slice(0, 1000),
+      new Date().toISOString(),
+    ]);
+    await db.run(
+      `DELETE FROM wsp_messages WHERE user_id = ? AND id NOT IN (
+         SELECT id FROM wsp_messages WHERE user_id = ? ORDER BY id DESC LIMIT ?
+       )`,
+      [userId, userId, WSP_HISTORY_TURNS]
+    );
+  } catch (err) {
+    console.error('[wsp] no se pudo guardar el historial de charla:', err.message);
+  }
+}
+
+// Mensaje de ayuda: se manda cuando alguien pregunta qué puede hacer el bot
+// o cómo se usa, y también una vez al vincular el WhatsApp por primera vez,
+// a modo de bienvenida guiada.
+const HELP_TEXT = `🤖 Esto es lo que puedo hacer por acá:
+• Cargar un gasto: "Gasté 5000 en nafta"
+• Cargar un ingreso: "Cobré el sueldo 450000"
+• Agendarte una reunión: "Reunión con el cole el jueves a las 15"
+• Guardarte un recordatorio: "Recordame pagar las expensas" o "Recordame llamar al banco mañana a las 10, avisame 1 hora antes"
+• Contestarte sobre tus propias finanzas o agenda: "¿Cuánto gasté en comida este mes?", "¿Qué tengo agendado esta semana?"
+Podés mandar varias cosas juntas en un solo mensaje. Para presupuestos, reparto de gastos entre varios, el gráfico de patrimonio y los gastos recurrentes con aviso, entrá al panel web — ahí están esas opciones.`;
+
 // ---------- límite de intentos de login ----------
 // En memoria, por email — alcanza para un solo proceso (que es lo que hay en
 // el plan gratis de Render). Si en algún momento corren varias instancias,
@@ -262,10 +336,7 @@ async function handleIncomingWhatsapp(item) {
     const candidate = await db.get('SELECT * FROM users WHERE wsp_link_code = ?', [code]);
     if (candidate) {
       await db.run('UPDATE users SET phone = ?, wsp_link_code = NULL WHERE id = ?', [phone, candidate.id]);
-      await wsp.sendText(
-        sender,
-        `¡Listo, ${candidate.display_name}! Tu WhatsApp quedó vinculado a tu Bitácora. De ahora en más escribime algo como "Gasté 5000 en nafta" y lo cargo solo.`
-      );
+      await wsp.sendText(sender, `¡Listo, ${candidate.display_name}! Tu WhatsApp quedó vinculado a tu Bitácora.\n\n${HELP_TEXT}`);
     } else {
       await wsp.sendText(
         sender,
@@ -281,24 +352,30 @@ async function handleIncomingWhatsapp(item) {
   );
   if (!hh) return;
 
+  // Historial corto de esta charla (ver recentWspHistory) — se busca ANTES
+  // de guardar el mensaje nuevo, para no mandárselo a la IA duplicado.
+  const history = await recentWspHistory(user.id);
+
   // Con la IA configurada, el mensaje se interpreta libre: gasto, ingreso,
-  // reunión, recordatorio o pregunta, incluso varias cosas mezcladas en un
-  // mismo mensaje. aiParseMessage devuelve null si la IA no está configurada
-  // o si algo falló — ahí cae al parser de reglas fijas de siempre (que solo
-  // entiende gastos/ingresos con un monto reconocible), para que la carga por
-  // WhatsApp nunca quede rota del todo.
-  const acciones = await aiParseMessage(body);
+  // reunión, recordatorio, pregunta o ayuda, incluso varias cosas mezcladas
+  // en un mismo mensaje. aiParseMessage devuelve null si la IA no está
+  // configurada o si algo falló — ahí cae al parser de reglas fijas de
+  // siempre (que solo entiende gastos/ingresos con un monto reconocible),
+  // para que la carga por WhatsApp nunca quede rota del todo.
+  const acciones = await aiParseMessage(body, history);
   if (acciones !== null) {
-    await handleAiAcciones(sender, user, hh, acciones);
+    const replyText = await handleAiAcciones(sender, user, hh, acciones, history);
+    await logWspTurn(user.id, 'user', body);
+    await logWspTurn(user.id, 'assistant', replyText);
     return;
   }
 
   const parsed = parseMessage(body);
   if (!parsed) {
-    await wsp.sendText(
-      sender,
-      'No encontré un monto en ese mensaje. Probá algo como "Gasté 5000 en nafta" o "Cobré el sueldo 450000".'
-    );
+    const replyText = 'No encontré un monto en ese mensaje. Probá algo como "Gasté 5000 en nafta" o "Cobré el sueldo 450000".';
+    await wsp.sendText(sender, replyText);
+    await logWspTurn(user.id, 'user', body);
+    await logWspTurn(user.id, 'assistant', replyText);
     return;
   }
 
@@ -315,21 +392,24 @@ async function handleIncomingWhatsapp(item) {
   if (myAccount) {
     await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [parsed.amount, myAccount.id]);
   }
+  if (parsed.amount < 0) await checkBudgetAlert(hh, parsed.category);
 
   const tipoLabel = parsed.amount < 0 ? 'Gasto registrado' : 'Ingreso registrado';
-  await wsp.sendText(sender, `✅ ${tipoLabel}: ${money(parsed.amount)} en ${parsed.category} (${parsed.description}).`);
+  const replyText = `✅ ${tipoLabel}: ${money(parsed.amount)} en ${parsed.category} (${parsed.description}).`;
+  await wsp.sendText(sender, replyText);
+  await logWspTurn(user.id, 'user', body);
+  await logWspTurn(user.id, 'assistant', replyText);
 }
 
 // Aplica la lista de acciones que entendió la IA (ver ai-parser.js): carga
 // cada gasto/ingreso/reunión/recordatorio en la base, contesta preguntas, y
 // al final le manda al usuario una sola confirmación con todo junto.
-async function handleAiAcciones(sender, user, hh, acciones) {
+async function handleAiAcciones(sender, user, hh, acciones, history) {
   if (acciones.length === 0) {
-    await wsp.sendText(
-      sender,
-      'No encontré nada para cargar en ese mensaje. Probá algo como "Gasté 5000 en nafta", "Tengo reunión con el cole el jueves a las 15" o "Recordame pagar las expensas".'
-    );
-    return;
+    const replyText =
+      'No encontré nada para cargar en ese mensaje. Probá algo como "Gasté 5000 en nafta", "Tengo reunión con el cole el jueves a las 15" o "Recordame pagar las expensas". Si no sabés bien qué puedo hacer, escribime "ayuda".';
+    await wsp.sendText(sender, replyText);
+    return replyText;
   }
 
   const myAccount = await db.get('SELECT * FROM accounts WHERE household_id = ? AND owner_user_id = ? LIMIT 1', [
@@ -350,6 +430,7 @@ async function handleAiAcciones(sender, user, hh, acciones) {
       if (myAccount) {
         await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [amount, myAccount.id]);
       }
+      if (a.tipo === 'gasto') await checkBudgetAlert(hh, a.categoria);
       const label = a.tipo === 'gasto' ? 'Gasto registrado' : 'Ingreso registrado';
       confirmaciones.push(`✅ ${label}: ${money(amount)} en ${a.categoria} (${a.descripcion})`);
     } else if (a.tipo === 'reunion') {
@@ -367,11 +448,15 @@ async function handleAiAcciones(sender, user, hh, acciones) {
       const target = a.cuando ? parseLocalAR(a.cuando) : null;
       confirmaciones.push(`✅ Recordatorio: ${a.texto}${target ? ` — ${formatWhenAR(target)}` : ''}`);
     } else if (a.tipo === 'pregunta') {
-      confirmaciones.push(await answerQuestion(hh, a.consulta));
+      confirmaciones.push(await answerQuestion(hh, a.consulta, history));
+    } else if (a.tipo === 'ayuda') {
+      confirmaciones.push(HELP_TEXT);
     }
   }
 
-  await wsp.sendText(sender, confirmaciones.join('\n'));
+  const replyText = confirmaciones.join('\n');
+  await wsp.sendText(sender, replyText);
+  return replyText;
 }
 
 // ---------- insights con IA (panel + resúmenes por WhatsApp) ----------
@@ -442,15 +527,24 @@ async function buildStatsSnapshot(hh) {
     [hh.id, todayStr, hh.id, todayStr]
   );
 
+  const gastoPorCategoriaEsteMes = porCategoria(thisMonthTx);
+  const budgetsRaw = await db.all('SELECT category, monthly_limit FROM budgets WHERE household_id = ?', [hh.id]);
+  const presupuestos = budgetsRaw.map((b) => ({
+    categoria: b.category,
+    tope: Number(b.monthly_limit),
+    gastado: gastoPorCategoriaEsteMes[b.category] || 0,
+  }));
+
   return {
     hoy: todayStr,
     patrimonio,
-    esteMes: { ingresos: ingresosDe(thisMonthTx), gastos: gastosDe(thisMonthTx), porCategoria: porCategoria(thisMonthTx) },
+    esteMes: { ingresos: ingresosDe(thisMonthTx), gastos: gastosDe(thisMonthTx), porCategoria: gastoPorCategoriaEsteMes },
     mesAnterior: { ingresos: ingresosDe(prevMonthTx), gastos: gastosDe(prevMonthTx), porCategoria: porCategoria(prevMonthTx) },
     estaSemana: { gastos: gastosDe(thisWeekTx) },
     semanaAnterior: { gastos: gastosDe(lastWeekTx) },
     tarjetas: cards,
     proximaAgenda: agenda,
+    presupuestos,
   };
 }
 
@@ -459,7 +553,7 @@ async function buildStatsSnapshot(hh) {
 // aparte que además se manda por WhatsApp.
 async function generateInsight(hh) {
   const snapshot = await buildStatsSnapshot(hh);
-  const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos). Estos son TODOS los datos disponibles — usalos tal cual están, sobre todo "estado" y "proximo_vencimiento" de las tarjetas, nunca inventes ni deduzcas una fecha o un estado distinto al que figura acá:\n${JSON.stringify(snapshot)}\n\nEscribí un resumen MUY corto (1-2 oraciones, en español, tono cercano y directo, sin emojis de más) con lo más relevante de su situación financiera o agenda ahora mismo — una comparación, una tendencia, algo útil, concreto y con números reales de los datos de arriba. Si además hay algo que amerite avisarles pronto y de forma proactiva (una tarjeta "pendiente de pago" cuyo "proximo_vencimiento" esté cerca, un gasto fuera de lo común para esa categoría, algo así), agregalo como alerta aparte, citando el dato exacto. Si no hay nada así, o si no estás seguro, "alert" va en null.\n\nRespondé SOLO con este JSON, sin texto alrededor ni bloques de código:\n{"insight":"...","alert":"..."|null}`;
+  const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos). Estos son TODOS los datos disponibles — usalos tal cual están, sobre todo "estado" y "proximo_vencimiento" de las tarjetas y "tope"/"gastado" de "presupuestos", nunca inventes ni deduzcas una fecha o un estado distinto al que figura acá:\n${JSON.stringify(snapshot)}\n\nEscribí un resumen MUY corto (1-2 oraciones, en español, tono cercano y directo, sin emojis de más) con lo más relevante de su situación financiera o agenda ahora mismo — una comparación, una tendencia, algo útil, concreto y con números reales de los datos de arriba. Si además hay algo que amerite avisarles pronto y de forma proactiva (una tarjeta "pendiente de pago" cuyo "proximo_vencimiento" esté cerca, una categoría de "presupuestos" donde "gastado" ya se acerca o pasó el "tope", un gasto fuera de lo común para esa categoría, algo así), agregalo como alerta aparte, citando el dato exacto. Los presupuestos ya avisan aparte apenas se pasan del tope, así que acá solo mencionalos si están por pasarse pronto, no si ya se avisó. Si no hay nada así, o si no estás seguro, "alert" va en null.\n\nRespondé SOLO con este JSON, sin texto alrededor ni bloques de código:\n{"insight":"...","alert":"..."|null}`;
   const raw = await ai.ask({ prompt, maxTokens: 400 });
   const json = ai.extractJson(raw);
   if (!json || typeof json.insight !== 'string') return;
@@ -522,10 +616,10 @@ async function maybeSendPeriodicSummary(hh) {
 // Responde una pregunta sobre sus propias finanzas/agenda desde WhatsApp,
 // usando el mismo resumen compacto como contexto (nunca le manda a la IA
 // datos de otro hogar).
-async function answerQuestion(hh, consulta) {
+async function answerQuestion(hh, consulta, history) {
   const snapshot = await buildStatsSnapshot(hh);
-  const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos — estos son TODOS los datos disponibles, no inventes nada que no esté acá):\n${JSON.stringify(snapshot)}\n\nPregunta: "${consulta}"\n\nRespondé en español, en 1-3 oraciones, directo y con los números concretos que tengas. Si la pregunta no se puede responder con estos datos, decilo. Respondé solo el texto de la respuesta, nada de JSON ni de formato especial.`;
-  const text = await ai.ask({ prompt, maxTokens: 300 });
+  const prompt = `Datos del hogar "${hh.name}" (montos en pesos argentinos — estos son TODOS los datos disponibles, no inventes nada que no esté acá):\n${JSON.stringify(snapshot)}\n\nPregunta: "${consulta}"\n\nRespondé en español, en 1-3 oraciones, directo y con los números concretos que tengas. Si la conversación reciente de abajo ayuda a entender a qué se refiere la pregunta (por ejemplo "¿y la semana pasada?"), usala. Si la pregunta no se puede responder con estos datos, decilo. Respondé solo el texto de la respuesta, nada de JSON ni de formato especial.`;
+  const text = await ai.ask({ prompt, maxTokens: 300, history });
   return text ? `💬 ${text}` : '🤔 No pude procesar esa pregunta, probá de nuevo en un rato.';
 }
 
@@ -1174,6 +1268,7 @@ async function start() {
       if (account_id) {
         await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [amount, account_id]);
       }
+      if (Number(amount) < 0) await checkBudgetAlert(hh, category);
       res.json({ ok: true });
     } catch (err) {
       next(err);

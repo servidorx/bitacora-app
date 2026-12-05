@@ -19,14 +19,23 @@ function configured() {
 /**
  * Le pregunta algo a Claude y devuelve el texto de la respuesta (o null si
  * falló o no está configurada la clave).
- * @param {{system?: string, prompt: string, maxTokens?: number}} opts
+ * @param {{system?: string, prompt: string, maxTokens?: number, history?: {role: 'user'|'assistant', content: string}[]}} opts
+ *   "history" son turnos previos de la MISMA conversación (más viejo primero)
+ *   que se mandan antes del mensaje nuevo, para que el modelo pueda resolver
+ *   algo como "¿y la semana pasada?" después de una pregunta anterior. Quien
+ *   llama es responsable de no mandar un historial gigante (ver
+ *   recentWspHistory en server.js, que lo limita a unos pocos mensajes).
  */
-async function ask({ system, prompt, maxTokens = 600 }) {
+async function ask({ system, prompt, maxTokens = 600, history }) {
   if (!ANTHROPIC_API_KEY) {
     console.warn('[ai] ANTHROPIC_API_KEY no configurada todavía — se omite la llamada a Claude.');
     return null;
   }
   try {
+    const messages =
+      Array.isArray(history) && history.length
+        ? [...history, { role: 'user', content: prompt }]
+        : [{ role: 'user', content: prompt }];
     const r = await fetch(API_URL, {
       method: 'POST',
       headers: {
@@ -38,7 +47,7 @@ async function ask({ system, prompt, maxTokens = 600 }) {
         model: MODEL,
         max_tokens: maxTokens,
         ...(system ? { system } : {}),
-        messages: [{ role: 'user', content: prompt }],
+        messages,
       }),
     });
     if (!r.ok) {

@@ -117,6 +117,19 @@ const SCHEMA_SQLITE = `
     created_at TEXT NOT NULL,
     UNIQUE (household_id, month_key)
   );
+
+  -- Historial corto de la charla por WhatsApp (por usuario), solo para
+  -- darle contexto a la IA entre mensajes seguidos ("¿y la semana pasada?"
+  -- después de preguntar algo) — no es un registro completo, se poda solo
+  -- a los últimos mensajes por usuario (ver trimWspHistory en server.js).
+  CREATE TABLE IF NOT EXISTS wsp_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_wsp_messages_user ON wsp_messages(user_id);
 `;
 
 // Misma forma que la de SQLite, en dialecto Postgres: SERIAL en vez de
@@ -229,6 +242,15 @@ const SCHEMA_POSTGRES = `
     created_at TEXT NOT NULL,
     UNIQUE (household_id, month_key)
   );
+
+  CREATE TABLE IF NOT EXISTS wsp_messages (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_wsp_messages_user ON wsp_messages(user_id);
 `;
 
 // Columnas agregadas después del diseño original de las tablas, en orden en
@@ -249,6 +271,10 @@ const SCHEMA_MIGRATIONS = [
   ['households', 'insight_at TEXT'],
   ['households', 'last_weekly_at TEXT'],
   ['households', 'last_monthly_at TEXT'],
+  // Avisos proactivos de presupuesto: en qué mes (YYYY-MM) ya se avisó que se
+  // pasó el tope de esa categoría, para no mandar el mismo aviso de nuevo con
+  // cada gasto que se cargue después dentro del mismo mes.
+  ['budgets', 'alerted_month TEXT'],
 ];
 
 let impl;
