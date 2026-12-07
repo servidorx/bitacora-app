@@ -203,6 +203,33 @@ async function checkRecurringExpenses() {
   return { sent };
 }
 
+// Avisa por WhatsApp unos días antes de que venza una tarjeta todavía no
+// marcada como pagada (ver columna "paid", que hoy se actualiza a mano en la
+// base — no hay un botón en el panel para marcarla pagada). Mismo patrón que
+// checkRecurringExpenses: como mucho un aviso por tarjeta y por mes.
+const CARD_DUE_REMIND_DAYS_BEFORE = 3;
+async function checkCardDueDates() {
+  if (!wsp.configured()) return { skipped: true };
+  const monthKey = monthKeyOf();
+  const cards = await db.all('SELECT * FROM cards WHERE paid = 0');
+  let sent = 0;
+  for (const c of cards) {
+    if (c.last_due_notified_month === monthKey) continue;
+    const dueDate = nextMonthlyOccurrence(c.due_day);
+    const daysLeft = Math.ceil((new Date(dueDate) - new Date(new Date().toISOString().slice(0, 10))) / 86400000);
+    if (daysLeft > CARD_DUE_REMIND_DAYS_BEFORE || daysLeft < 0) continue;
+    const minLine = c.minimum_payment ? ` (mínimo ${money(Number(c.minimum_payment))})` : '';
+    await notifyHousehold(
+      c.household_id,
+      c.owner_user_id,
+      `💳 ${c.name} vence el ${dueDate}: ${money(Number(c.statement_total))}${minLine}.`
+    );
+    await db.run('UPDATE cards SET last_due_notified_month = ? WHERE id = ?', [monthKey, c.id]);
+    sent += 1;
+  }
+  return { sent };
+}
+
 // Si ese gasto hizo que la categoría se pase del presupuesto cargado para
 // este mes, avisa a todo el hogar por WhatsApp — una sola vez por mes y por
 // categoría (se marca en "alerted_month"), para no repetir el aviso con cada
@@ -651,10 +678,47 @@ async function runDailyInsights() {
   return { generated };
 }
 
-async function handleWhatsappWebhookPayload(rawBody, eventHeader) {
+// Kapso reintenta la entrega del webhook si no le contestamos 200 a tiempo
+// (pasa sobre todo cuando el servicio estaba "dormido" y tarda en despertar
+// con el primer mensaje que le llega) — sin esto, cada reintento procesaba el
+// mensaje de nuevo y el gasto quedaba cargado dos veces. Según la doc de
+// Kapso, cada entrega trae un header X-Idempotency-Key estable entre
+// reintentos del mismo evento; si no viene (payloads más viejos), se usa como
+// respaldo el id del primer mensaje del batch.
+function isUniqueViolation(err) {
+  if (!err) return false;
+  if (err.code === '23505') return true; // postgres: unique_violation
+  return /UNIQUE constraint failed/i.test(err.message || ''); // sqlite
+}
+
+async function markWebhookEventSeen(key) {
+  try {
+    await db.run('INSERT INTO wsp_webhook_events (id, created_at) VALUES (?, ?)', [key, new Date().toISOString()]);
+    // poda oportunista: alcanza con un par de días (los reintentos de Kapso
+    // pasan a los ~10s y ~40s), así la tabla no crece sin límite.
+    const cutoff = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+    await db.run('DELETE FROM wsp_webhook_events WHERE created_at < ?', [cutoff]);
+    return false; // primera vez que se ve esta entrega
+  } catch (err) {
+    if (isUniqueViolation(err)) return true; // ya se había procesado
+    // si falla por otra razón (ej. problema de conexión), mejor arriesgarse a
+    // un duplicado raro que perder un mensaje real en silencio
+    console.error('[wsp] no se pudo registrar la clave de idempotencia del webhook, se procesa igual:', err);
+    return false;
+  }
+}
+
+async function handleWhatsappWebhookPayload(rawBody, eventHeader, idempotencyKey) {
   const payload = JSON.parse(rawBody.toString('utf8'));
   if (eventHeader && eventHeader !== 'whatsapp.message.received') return;
   const items = payload.batch ? payload.data || [] : [payload];
+
+  const dedupeKey = idempotencyKey || (items[0] && items[0].message && items[0].message.id) || null;
+  if (dedupeKey && (await markWebhookEventSeen(dedupeKey))) {
+    console.log('[wsp] entrega de webhook repetida, se ignora:', dedupeKey);
+    return;
+  }
+
   for (const item of items) {
     await handleIncomingWhatsapp(item);
   }
@@ -674,12 +738,14 @@ async function start() {
     runDailyInsights().catch((err) => console.error('[ai] error en el chequeo inicial de insights:', err));
     snapshotNetWorth().catch((err) => console.error('[patrimonio] error en la foto inicial:', err));
     checkRecurringExpenses().catch((err) => console.error('[recurrentes] error en el chequeo inicial:', err));
+    checkCardDueDates().catch((err) => console.error('[tarjetas] error en el chequeo inicial:', err));
   }, 15 * 1000).unref();
   setInterval(() => {
     checkReminders().catch((err) => console.error('[recordatorios] error en el chequeo periódico:', err));
     runDailyInsights().catch((err) => console.error('[ai] error en el chequeo periódico de insights:', err));
     snapshotNetWorth().catch((err) => console.error('[patrimonio] error en la foto periódica:', err));
     checkRecurringExpenses().catch((err) => console.error('[recurrentes] error en el chequeo periódico:', err));
+    checkCardDueDates().catch((err) => console.error('[tarjetas] error en el chequeo periódico:', err));
   }, 10 * 60 * 1000).unref();
 
   if (inProd) {
@@ -705,7 +771,7 @@ async function start() {
       return res.status(401).send('firma inválida');
     }
     res.status(200).send('ok');
-    handleWhatsappWebhookPayload(req.body, req.get('X-Webhook-Event')).catch((err) => {
+    handleWhatsappWebhookPayload(req.body, req.get('X-Webhook-Event'), req.get('X-Idempotency-Key')).catch((err) => {
       console.error('Error procesando webhook de WhatsApp:', err);
     });
   });
@@ -890,7 +956,8 @@ async function start() {
       const insights = await runDailyInsights();
       const patrimonio = await snapshotNetWorth();
       const recurrentes = await checkRecurringExpenses();
-      res.json({ ok: true, ...result, insights, patrimonio, recurrentes });
+      const tarjetas = await checkCardDueDates();
+      res.json({ ok: true, ...result, insights, patrimonio, recurrentes, tarjetas });
     } catch (err) {
       console.error('[recordatorios] error en chequeo disparado externamente:', err);
       res.status(500).json({ error: 'error interno' });
@@ -1269,6 +1336,63 @@ async function start() {
         await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [amount, account_id]);
       }
       if (Number(amount) < 0) await checkBudgetAlert(hh, category);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Corrige un movimiento ya cargado (antes, si te equivocabas, la única
+  // forma de arreglarlo era cargar uno al revés para compensar). Deshace el
+  // efecto del monto viejo sobre la cuenta vieja y aplica el nuevo monto a la
+  // cuenta nueva, aunque hayas cambiado de cuenta en el mismo pedido.
+  app.put('/api/transactions/:id', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const existing = await db.get('SELECT * FROM transactions WHERE id = ? AND household_id = ?', [
+        req.params.id,
+        hh.id,
+      ]);
+      if (!existing) return res.status(404).json({ error: 'Movimiento no encontrado' });
+
+      const { account_id, owner_user_id, amount, category, description, occurred_at } = req.body || {};
+      if (!amount || !category || !description || !occurred_at) {
+        return res.status(400).json({ error: 'Faltan datos (amount, category, description, occurred_at)' });
+      }
+      const newAmount = Number(amount);
+      const newAccountId = account_id || null;
+
+      if (existing.account_id) {
+        await db.run('UPDATE accounts SET balance = balance - ? WHERE id = ?', [existing.amount, existing.account_id]);
+      }
+      if (newAccountId) {
+        await db.run('UPDATE accounts SET balance = balance + ? WHERE id = ?', [newAmount, newAccountId]);
+      }
+      await db.run(
+        `UPDATE transactions SET account_id = ?, owner_user_id = ?, amount = ?, category = ?, description = ?, occurred_at = ?
+         WHERE id = ?`,
+        [newAccountId, owner_user_id || null, newAmount, category, description, occurred_at, existing.id]
+      );
+      if (newAmount < 0) await checkBudgetAlert(hh, category);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/transactions/:id', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const existing = await db.get('SELECT * FROM transactions WHERE id = ? AND household_id = ?', [
+        req.params.id,
+        hh.id,
+      ]);
+      if (!existing) return res.status(404).json({ error: 'Movimiento no encontrado' });
+
+      if (existing.account_id) {
+        await db.run('UPDATE accounts SET balance = balance - ? WHERE id = ?', [existing.amount, existing.account_id]);
+      }
+      await db.run('DELETE FROM transactions WHERE id = ?', [existing.id]);
       res.json({ ok: true });
     } catch (err) {
       next(err);

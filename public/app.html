@@ -256,7 +256,7 @@
               </div>
               <div class="errmsg" id="mov-err"></div>
               <div class="actions">
-                <button type="submit" class="btn">Guardar movimiento</button>
+                <button type="submit" class="btn" id="mov-submit-btn">Guardar movimiento</button>
                 <button type="button" class="btn ghost" id="btn-cancel-addmov">Cancelar</button>
               </div>
             </form>
@@ -264,9 +264,15 @@
             ${dash.movimientos
               .map(
                 (t) => `
-              <div class="mov-row">
+              <div class="mov-row" data-id="${t.id}">
                 <span class="mv-l">${iconBadge(t.amount > 0 ? 'arrow-down-left' : 'arrow-up-right', t.amount > 0 ? 'mint' : 'rose', 13)}${who(membersById[t.owner_user_id], t.owner_user_id)}<span><span class="mv-d">${t.occurred_at.slice(5, 10)}</span>${t.description}</span></span>
-                <span class="mv-v ${t.amount > 0 ? 'pos' : ''}">${t.amount > 0 ? '+' : ''}${money(t.amount)}</span>
+                <span class="mv-right">
+                  <span class="mv-v ${t.amount > 0 ? 'pos' : ''}">${t.amount > 0 ? '+' : ''}${money(t.amount)}</span>
+                  <span class="mov-actions">
+                    <button type="button" class="iconbtn sm mov-edit" title="Editar">${icon('pencil', 13)}</button>
+                    <button type="button" class="iconbtn sm mov-del" title="Eliminar">${icon('trash-2', 13)}</button>
+                  </span>
+                </span>
               </div>`
               )
               .join('') || '<div class="note">Todavía no cargaste movimientos.</div>'}
@@ -610,33 +616,50 @@
         });
       });
 
-      // ---------- agregar movimiento ----------
+      // ---------- agregar / editar / borrar movimiento ----------
       const formAddMov = document.getElementById('form-addmov');
       const btnToggleAddMov = document.getElementById('btn-toggle-addmov');
       const btnCancelAddMov = document.getElementById('btn-cancel-addmov');
       const movFecha = document.getElementById('mov-fecha');
       const movTipo = document.getElementById('mov-tipo');
       const movErr = document.getElementById('mov-err');
+      const movSubmitBtn = document.getElementById('mov-submit-btn');
+      let editingMovId = null;
 
       movFecha.value = new Date().toISOString().slice(0, 10);
 
-      btnToggleAddMov.addEventListener('click', () => {
-        formAddMov.hidden = !formAddMov.hidden;
-        if (!formAddMov.hidden) document.getElementById('mov-monto').focus();
-      });
-      btnCancelAddMov.addEventListener('click', () => {
+      function setMovTipo(tipo) {
+        movTipo.value = tipo;
+        formAddMov.querySelectorAll('.segbtn button').forEach((b) => {
+          b.classList.toggle('active', b.dataset.tipo === tipo);
+        });
+      }
+
+      function resetMovForm() {
         formAddMov.reset();
         movFecha.value = new Date().toISOString().slice(0, 10);
+        setMovTipo('gasto');
         movErr.textContent = '';
+        editingMovId = null;
+        movSubmitBtn.textContent = 'Guardar movimiento';
+      }
+
+      btnToggleAddMov.addEventListener('click', () => {
+        if (!formAddMov.hidden && editingMovId === null) {
+          formAddMov.hidden = true;
+          return;
+        }
+        resetMovForm();
+        formAddMov.hidden = false;
+        document.getElementById('mov-monto').focus();
+      });
+      btnCancelAddMov.addEventListener('click', () => {
+        resetMovForm();
         formAddMov.hidden = true;
       });
 
       formAddMov.querySelectorAll('.segbtn button').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          formAddMov.querySelectorAll('.segbtn button').forEach((b) => b.classList.remove('active'));
-          btn.classList.add('active');
-          movTipo.value = btn.dataset.tipo;
-        });
+        btn.addEventListener('click', () => setMovTipo(btn.dataset.tipo));
       });
 
       formAddMov.addEventListener('submit', async (e) => {
@@ -657,8 +680,9 @@
           owner_user_id: document.getElementById('mov-quien').value || null,
         };
         try {
-          const r = await fetch('/api/transactions', {
-            method: 'POST',
+          const url = editingMovId ? `/api/transactions/${editingMovId}` : '/api/transactions';
+          const r = await fetch(url, {
+            method: editingMovId ? 'PUT' : 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
@@ -668,6 +692,47 @@
         } catch (ex) {
           movErr.textContent = ex.message;
         }
+      });
+
+      // editar: precarga el formulario de arriba con los datos de ese movimiento
+      root.querySelectorAll('.mov-edit').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.mov-row');
+          const t = dash.movimientos.find((m) => String(m.id) === row.dataset.id);
+          if (!t) return;
+          editingMovId = t.id;
+          setMovTipo(t.amount < 0 ? 'gasto' : 'ingreso');
+          document.getElementById('mov-monto').value = Math.abs(t.amount);
+          movFecha.value = t.occurred_at.slice(0, 10);
+          document.getElementById('mov-categoria').value = t.category;
+          document.getElementById('mov-desc').value = t.description;
+          document.getElementById('mov-cuenta').value = t.account_id || '';
+          document.getElementById('mov-quien').value = t.owner_user_id || '';
+          movSubmitBtn.textContent = 'Guardar cambios';
+          movErr.textContent = '';
+          formAddMov.hidden = false;
+          formAddMov.scrollIntoView({ block: 'nearest' });
+          document.getElementById('mov-monto').focus();
+        });
+      });
+
+      // borrar: confirmación chica dentro de la misma fila, sin diálogos nativos
+      root.querySelectorAll('.mov-del').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.mov-row');
+          row.classList.add('mov-row-confirm');
+          row.innerHTML = `
+            <span class="mv-l">${icon('trash-2', 13)} ¿Eliminar este movimiento?</span>
+            <span class="mov-actions">
+              <button type="button" class="btn ghost" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem;" id="mov-del-cancel">Cancelar</button>
+              <button type="button" class="btn" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem; background:var(--critical);" id="mov-del-confirm">Eliminar</button>
+            </span>`;
+          row.querySelector('#mov-del-cancel').addEventListener('click', () => load());
+          row.querySelector('#mov-del-confirm').addEventListener('click', async () => {
+            await fetch(`/api/transactions/${row.dataset.id}`, { method: 'DELETE' });
+            load();
+          });
+        });
       });
 
       // ---------- agregar reunión ----------

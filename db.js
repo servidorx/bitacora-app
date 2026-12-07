@@ -130,6 +130,16 @@ const SCHEMA_SQLITE = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_wsp_messages_user ON wsp_messages(user_id);
+
+  -- Claves de idempotencia de entregas del webhook de WhatsApp ya procesadas
+  -- (ver markWebhookEventSeen en server.js): evita cargar el mismo gasto dos
+  -- veces cuando Kapso reintenta la entrega (por ejemplo, si el servicio
+  -- tardó en responder por estar "dormido"). Se podan solas, no hace falta
+  -- guardar más que un par de días.
+  CREATE TABLE IF NOT EXISTS wsp_webhook_events (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+  );
 `;
 
 // Misma forma que la de SQLite, en dialecto Postgres: SERIAL en vez de
@@ -251,6 +261,11 @@ const SCHEMA_POSTGRES = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_wsp_messages_user ON wsp_messages(user_id);
+
+  CREATE TABLE IF NOT EXISTS wsp_webhook_events (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+  );
 `;
 
 // Columnas agregadas después del diseño original de las tablas, en orden en
@@ -275,6 +290,10 @@ const SCHEMA_MIGRATIONS = [
   // pasó el tope de esa categoría, para no mandar el mismo aviso de nuevo con
   // cada gasto que se cargue después dentro del mismo mes.
   ['budgets', 'alerted_month TEXT'],
+  // Recordatorio automático de vencimiento de tarjetas: en qué mes (YYYY-MM)
+  // ya se avisó, para no repetir el aviso en cada chequeo periódico dentro
+  // del mismo mes (ver checkCardDueDates en server.js).
+  ['cards', 'last_due_notified_month TEXT'],
 ];
 
 let impl;

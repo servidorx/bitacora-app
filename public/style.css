@@ -277,6 +277,10 @@ html { scroll-behavior: smooth; }
 .mov-row .mv-d { color: var(--ink-faint); font-size: 0.74rem; margin-right: 0.5rem; }
 .mov-row .mv-v { font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--critical); }
 .mov-row .mv-v.pos { color: var(--good); }
+.mov-row .mv-right { display: flex; align-items: center; gap: 0.5rem; flex: none; }
+.mov-row .mov-actions { display: flex; gap: 0.2rem; }
+.iconbtn.sm { width: 1.5rem; height: 1.5rem; border-radius: 7px; }
+.mov-row-confirm .mv-l { color: var(--critical); font-weight: 500; }
 
 .cat-row { display: grid; grid-template-columns: 8.5rem 1fr 3.4rem; align-items: center; gap: 0.6rem; margin-bottom: 0.6rem; font-size: 0.82rem; }
 .cat-track { background: var(--surface-3); border-radius: 999px; height: 0.45rem; overflow: hidden; }
