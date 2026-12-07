@@ -22,23 +22,52 @@
 <script src="/theme.js"></script>
 </head>
 <body>
-  <div class="wrap">
-    <header class="top">
-      <div class="brand"><span class="mark" id="brand-mark"></span>Bitácora<span class="tag" id="hh-type">—</span></div>
-      <div style="display:flex; align-items:center; gap:0.6rem;">
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-brand"><span class="mark" id="brand-mark"></span>Bitácora</div>
+      <nav class="side-nav"></nav>
+      <div class="side-foot">
+        <span class="who-chip" id="sf-initial">·</span>
+        <div class="sf-text">
+          <div class="sf-name" id="sf-name">—</div>
+          <div class="sf-sub" id="sf-sub">—</div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <div class="topbar">
         <span class="note" id="invite-note" style="margin:0;"></span>
         <button type="button" class="iconbtn" id="btn-theme-toggle" title="Cambiar tema"></button>
         <button class="btn ghost" id="btn-logout" style="width:auto; padding:0.45rem 0.9rem; font-size:0.78rem;">Salir</button>
       </div>
-    </header>
-
-    <div id="root">Cargando…</div>
+      <div class="content">
+        <div id="root">Cargando…</div>
+      </div>
+    </div>
   </div>
 
   <script>
     document.getElementById('brand-mark').innerHTML = icon('compass', 18);
     document.getElementById('btn-logout').innerHTML = icon('log-out', 14) + ' Salir';
     initThemeToggleButton();
+
+    const SIDE_LINKS = [
+      { href: '#sec-dashboard', label: 'Dashboard', ic: 'bar-chart-3' },
+      { href: '#sec-movimientos', label: 'Movimientos', ic: 'receipt' },
+      { href: '#sec-presupuestos', label: 'Presupuestos', ic: 'target' },
+      { href: '#sec-tarjetas', label: 'Tarjetas', ic: 'credit-card' },
+      { href: '#sec-recordatorios', label: 'Recordatorios', ic: 'bell' },
+    ];
+    document.querySelector('.side-nav').innerHTML = SIDE_LINKS.map((l, i) => `
+      <a href="${l.href}" class="${i === 0 ? 'active' : ''}">${icon(l.ic, 16)}<span class="label">${l.label}</span></a>
+    `).join('');
+    document.querySelectorAll('.side-nav a').forEach((a) => {
+      a.addEventListener('click', () => {
+        document.querySelectorAll('.side-nav a').forEach((x) => x.classList.remove('active'));
+        a.classList.add('active');
+      });
+    });
     function money(n) {
       const v = Math.round(n);
       return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-AR');
@@ -112,7 +141,10 @@
       const membersById = Object.fromEntries(dash.members.map((m) => [m.id, m]));
       memberOrder = dash.members.map((m) => m.id);
 
-      document.getElementById('hh-type').textContent = dash.household.type === 'pareja' ? 'Pareja' : 'Individual';
+      const hhTypeLabel = dash.household.type === 'pareja' ? 'Pareja' : 'Individual';
+      document.getElementById('sf-initial').textContent = (me.user.display_name || '?').trim().charAt(0).toUpperCase();
+      document.getElementById('sf-name').textContent = me.user.display_name;
+      document.getElementById('sf-sub').textContent = `${dash.household.name} · ${hhTypeLabel}`;
       if (dash.household.type !== 'pareja') {
         document.getElementById('invite-note').innerHTML =
           `Código para invitar a alguien: <b class="mono">${dash.household.invite_code}</b>`;
@@ -120,7 +152,7 @@
 
       const root = document.getElementById('root');
       root.innerHTML = `
-        <section class="hero">
+        <section class="hero" id="sec-dashboard">
           <div class="eyebrow">Hola, ${me.user.display_name}</div>
           <div class="num">${money(dash.cashflow.ingresos)}</div>
           <div class="sub">Ingresos registrados del hogar "${dash.household.name}" este mes. Gastos: ${money(dash.cashflow.gastos)} · Balance: ${money(dash.cashflow.balance)}.</div>
@@ -137,7 +169,19 @@
 
         <section class="grid2">
           <div class="card">
-            <div class="card-head"><h2>${iconBadge('wallet','mint',15)} Cuentas</h2><span class="sub">Saldos actuales</span></div>
+            <div class="card-head"><h2>${iconBadge('wallet','mint',15)} Cuentas</h2><span class="sub">Distribución</span></div>
+            ${(() => {
+              const totalBal = dash.accounts.reduce((s, a) => s + Math.max(0, a.balance), 0) || 1;
+              return dash.accounts.length > 1
+                ? `<div class="alloc-bar">${dash.accounts
+                    .map((a, i) => {
+                      const pct = Math.max(0, (Math.max(0, a.balance) / totalBal) * 100);
+                      const color = BADGE_COLORS[i % BADGE_COLORS.length];
+                      return pct > 0 ? `<div class="alloc-seg" style="width:${pct}%; background:var(--b-${color}-fg);" title="${a.name}: ${money(a.balance)}"></div>` : '';
+                    })
+                    .join('')}</div>`
+                : '';
+            })()}
             ${dash.accounts
               .map(
                 (a, i) => `
@@ -164,7 +208,7 @@
         </section>
 
         <section class="grid2">
-          <div class="card">
+          <div class="card" id="sec-movimientos">
             <div class="card-head">
               <h2>${iconBadge('receipt','violet',15)} Movimientos</h2>
               <div style="display:flex; align-items:center; gap:0.6rem;">
@@ -248,7 +292,7 @@
           </div>
         </section>
 
-        <section class="card full">
+        <section class="card full" id="sec-tarjetas">
           <div class="card-head"><h2>${iconBadge('credit-card','rose',15)} Tarjetas de crédito</h2><span class="sub">Cierre y vencimiento</span></div>
           <div class="card-grid">
             ${dash.cards
@@ -267,7 +311,7 @@
         </section>
 
         <section class="grid2">
-          <div class="card">
+          <div class="card" id="sec-presupuestos">
             <div class="card-head">
               <h2>${iconBadge('target','amber',15)} Presupuestos</h2>
               <div style="display:flex; align-items:center; gap:0.6rem;">
@@ -340,7 +384,7 @@
                   const h = Math.max(6, Math.round(((n.patrimonio - min) / range) * 100));
                   const [y, m] = n.month_key.split('-');
                   return `<div style="flex:1; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; height:100%; gap:0.35rem;">
-                    <div style="width:100%; max-width:2.2rem; height:${h}%; border-radius:0.4rem 0.4rem 0 0; background:linear-gradient(180deg,#0891b2,#7c3aed);" title="${money(n.patrimonio)}"></div>
+                    <div style="width:100%; max-width:2.2rem; height:${h}%; border-radius:0.4rem 0.4rem 0 0; background:var(--brand);" title="${money(n.patrimonio)}"></div>
                     <span style="font-size:0.68rem; color:var(--ink-faint);">${m}/${y.slice(2)}</span>
                   </div>`;
                 })
@@ -396,7 +440,7 @@
         </section>
 
         <section class="grid2">
-          <div class="card">
+          <div class="card" id="sec-reuniones">
             <div class="card-head">
               <h2>${iconBadge('calendar','sky',15)} Reuniones</h2>
               <div style="display:flex; align-items:center; gap:0.6rem;">
@@ -440,7 +484,7 @@
               .join('') || '<div class="note">Sin reuniones cargadas.</div>'}
           </div>
 
-          <div class="card">
+          <div class="card" id="sec-recordatorios">
             <div class="card-head">
               <h2>${iconBadge('bell','violet',15)} Recordatorios</h2>
               <div style="display:flex; align-items:center; gap:0.6rem;">
