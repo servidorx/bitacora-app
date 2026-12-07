@@ -10,6 +10,13 @@ const bcrypt = require('bcryptjs');
 
 const usingPostgres = !!process.env.DATABASE_URL;
 
+// Categorías de gasto con las que arranca cada hogar nuevo (después, cada
+// hogar las puede renombrar, borrar o agregar las suyas — ver /api/categories
+// en server.js). "Ingreso" queda afuera a propósito: es una categoría
+// reservada que la propia app le pone a todos los ingresos, no una que el
+// usuario elija.
+const DEFAULT_CATEGORIES = ['Vivienda', 'Supermercado', 'Transporte', 'Salud', 'Servicios', 'Ocio', 'Otros'];
+
 const SCHEMA_SQLITE = `
   CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -140,6 +147,41 @@ const SCHEMA_SQLITE = `
     id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL
   );
+
+  -- Categorías de gasto propias de cada hogar (antes eran una lista fija
+  -- compartida por toda la app). "position" define el orden en los
+  -- desplegables del panel; una categoría nueva se agrega al final.
+  CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (household_id, name)
+  );
+
+  -- Metas de ahorro (Fase 3): el progreso se alimenta a mano con "aportes"
+  -- (savings_contributions) que vos cargás, ninguna meta está atada al saldo
+  -- de una cuenta. "current_amount" nunca se guarda como columna — siempre se
+  -- calcula como la suma de sus aportes, para que nunca se pueda desincronizar.
+  CREATE TABLE IF NOT EXISTS savings_goals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    name TEXT NOT NULL,
+    target_amount REAL NOT NULL,
+    target_date TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS savings_contributions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal_id INTEGER NOT NULL REFERENCES savings_goals(id),
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    owner_user_id INTEGER REFERENCES users(id),
+    amount REAL NOT NULL,
+    description TEXT,
+    occurred_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `;
 
 // Misma forma que la de SQLite, en dialecto Postgres: SERIAL en vez de
@@ -266,6 +308,34 @@ const SCHEMA_POSTGRES = `
     id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS categories (
+    id SERIAL PRIMARY KEY,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (household_id, name)
+  );
+
+  CREATE TABLE IF NOT EXISTS savings_goals (
+    id SERIAL PRIMARY KEY,
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    name TEXT NOT NULL,
+    target_amount DOUBLE PRECISION NOT NULL,
+    target_date TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS savings_contributions (
+    id SERIAL PRIMARY KEY,
+    goal_id INTEGER NOT NULL REFERENCES savings_goals(id),
+    household_id INTEGER NOT NULL REFERENCES households(id),
+    owner_user_id INTEGER REFERENCES users(id),
+    amount DOUBLE PRECISION NOT NULL,
+    description TEXT,
+    occurred_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
 `;
 
 // Columnas agregadas después del diseño original de las tablas, en orden en
@@ -298,6 +368,27 @@ const SCHEMA_MIGRATIONS = [
 
 let impl;
 
+// Los hogares creados antes de que existiera esta tabla (cualquier hogar ya
+// en producción) no tienen ninguna fila acá todavía. Se corre en cada
+// arranque — es barata y no hace nada si ya tienen categorías — para que
+// ningún hogar viejo se quede sin categorías y, con eso, sin poder cargar
+// gastos por el bot ni usar presupuestos/recurrentes.
+async function backfillDefaultCategories() {
+  const households = await impl.all(
+    'SELECT h.id FROM households h WHERE NOT EXISTS (SELECT 1 FROM categories c WHERE c.household_id = h.id)'
+  );
+  for (const h of households) {
+    for (let i = 0; i < DEFAULT_CATEGORIES.length; i++) {
+      await impl.run('INSERT INTO categories (household_id, name, position) VALUES (?, ?, ?)', [
+        h.id,
+        DEFAULT_CATEGORIES[i],
+        i,
+      ]);
+    }
+  }
+  return households.length;
+}
+
 if (usingPostgres) {
   const { Pool } = require('pg');
   const pool = new Pool({
@@ -324,6 +415,7 @@ if (usingPostgres) {
       for (const [table, col] of SCHEMA_MIGRATIONS) {
         await pool.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col}`);
       }
+      await backfillDefaultCategories();
     },
     async get(sql, params = []) {
       const r = await pool.query(toPgSql(sql), params);
@@ -359,6 +451,7 @@ if (usingPostgres) {
           if (!/duplicate column name/i.test(err.message)) throw err;
         }
       }
+      await backfillDefaultCategories();
     },
     async get(sql, params = []) {
       return sqliteDb.prepare(sql).get(...params);
@@ -407,6 +500,10 @@ async function seedIfEmpty() {
 
   await impl.run('INSERT INTO household_members (household_id, user_id) VALUES (?, ?)', [hh, luId]);
   await impl.run('INSERT INTO household_members (household_id, user_id) VALUES (?, ?)', [hh, nicoId]);
+
+  for (let i = 0; i < DEFAULT_CATEGORIES.length; i++) {
+    await impl.run('INSERT INTO categories (household_id, name, position) VALUES (?, ?, ?)', [hh, DEFAULT_CATEGORIES[i], i]);
+  }
 
   const accShared = (
     await impl.run('INSERT INTO accounts (household_id, owner_user_id, name, note, balance) VALUES (?, ?, ?, ?, ?)', [
@@ -491,6 +588,23 @@ async function seedIfEmpty() {
   await rem(null, 'Confirmar asistencia a la boda de Caro', null, 1);
   await rem(null, 'Armar el presupuesto de enero', null, 0);
 
+  const goalViaje = (
+    await impl.run('INSERT INTO savings_goals (household_id, name, target_amount, target_date, created_at) VALUES (?, ?, ?, ?, ?)', [
+      hh,
+      'Viaje a Bariloche',
+      300000,
+      '2027-01-15',
+      now,
+    ])
+  ).lastInsertRowid;
+  const contrib = async (goalId, ownerId, amount, description, date) =>
+    impl.run(
+      'INSERT INTO savings_contributions (goal_id, household_id, owner_user_id, amount, description, occurred_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [goalId, hh, ownerId, amount, description, date, now]
+    );
+  await contrib(goalViaje, luId, 50000, 'Primer aporte', '2026-11-05');
+  await contrib(goalViaje, nicoId, 30000, null, '2026-11-20');
+
   console.log('Seed de demo cargado: lu@demo.local / nico@demo.local, contraseña demo1234');
 }
 
@@ -502,4 +616,5 @@ module.exports = {
   run: impl.run,
   inviteCode,
   seedIfEmpty,
+  DEFAULT_CATEGORIES,
 };

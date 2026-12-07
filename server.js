@@ -7,7 +7,7 @@ const db = require('./db');
 const wsp = require('./wsp');
 const ai = require('./ai');
 const { parseMessage } = require('./wsp-parser');
-const { aiParseMessage, CATEGORIAS } = require('./ai-parser');
+const { aiParseMessage } = require('./ai-parser');
 
 const inProd = db.usingPostgres;
 
@@ -19,6 +19,58 @@ function money(n) {
 
 function normalizePhone(p) {
   return String(p || '').replace(/[^\d]/g, '');
+}
+
+// Nombres de las categorías de gasto propias de un hogar, en el orden en que
+// se muestran en el panel (ver tabla "categories" en db.js). Reemplaza a la
+// lista fija que había antes — cada hogar arranca con las de siempre
+// (db.DEFAULT_CATEGORIES) pero las puede renombrar, borrar o agregar las
+// suyas desde /api/categories.
+async function categoryNamesOf(householdId) {
+  const rows = await db.all('SELECT name FROM categories WHERE household_id = ? ORDER BY position ASC, id ASC', [
+    householdId,
+  ]);
+  return rows.map((r) => r.name);
+}
+
+// Nombres de las metas de ahorro de un hogar (Fase 3), en el orden en que se
+// crearon — se le pasan a aiParseMessage/parseMessage para que un mensaje
+// como "puse $20.000 para el viaje" se reconozca como aporte en vez de gasto.
+async function goalNamesOf(householdId) {
+  const rows = await db.all('SELECT name FROM savings_goals WHERE household_id = ? ORDER BY created_at ASC, id ASC', [
+    householdId,
+  ]);
+  return rows.map((r) => r.name);
+}
+
+function normalizeForMatch(s) {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .trim();
+}
+
+// Encuentra la meta de ahorro que mejor matchea un texto libre (el nombre que
+// escribió el usuario, o el que extrajo la IA, que no tiene por qué ser
+// idéntico al guardado). Primero intenta un match exacto y, si no hay, un
+// match parcial en cualquier dirección — así "para bariloche" encuentra
+// "Viaje a Bariloche" y viceversa.
+async function matchGoalByName(householdId, text) {
+  const needle = normalizeForMatch(text);
+  if (!needle) return null;
+  const goals = await db.all('SELECT * FROM savings_goals WHERE household_id = ?', [householdId]);
+  let best = goals.find((g) => normalizeForMatch(g.name) === needle);
+  if (best) return best;
+  best = goals.find((g) => normalizeForMatch(g.name).includes(needle) || needle.includes(normalizeForMatch(g.name)));
+  return best || null;
+}
+
+async function currentAmountOfGoal(goalId) {
+  const row = await db.get('SELECT COALESCE(SUM(amount),0) AS total FROM savings_contributions WHERE goal_id = ?', [
+    goalId,
+  ]);
+  return Number(row.total);
 }
 
 // ---------- avisos por WhatsApp de reuniones y recordatorios ----------
@@ -382,14 +434,17 @@ async function handleIncomingWhatsapp(item) {
   // Historial corto de esta charla (ver recentWspHistory) — se busca ANTES
   // de guardar el mensaje nuevo, para no mandárselo a la IA duplicado.
   const history = await recentWspHistory(user.id);
+  const categorias = await categoryNamesOf(hh.id);
+  const metas = await goalNamesOf(hh.id);
 
   // Con la IA configurada, el mensaje se interpreta libre: gasto, ingreso,
-  // reunión, recordatorio, pregunta o ayuda, incluso varias cosas mezcladas
-  // en un mismo mensaje. aiParseMessage devuelve null si la IA no está
-  // configurada o si algo falló — ahí cae al parser de reglas fijas de
-  // siempre (que solo entiende gastos/ingresos con un monto reconocible),
-  // para que la carga por WhatsApp nunca quede rota del todo.
-  const acciones = await aiParseMessage(body, history);
+  // aporte a una meta de ahorro, reunión, recordatorio, pregunta o ayuda,
+  // incluso varias cosas mezcladas en un mismo mensaje. aiParseMessage
+  // devuelve null si la IA no está configurada o si algo falló — ahí cae al
+  // parser de reglas fijas de siempre (que solo entiende gastos/ingresos/
+  // aportes con un monto reconocible), para que la carga por WhatsApp nunca
+  // quede rota del todo.
+  const acciones = await aiParseMessage(body, history, categorias, metas);
   if (acciones !== null) {
     const replyText = await handleAiAcciones(sender, user, hh, acciones, history);
     await logWspTurn(user.id, 'user', body);
@@ -397,9 +452,30 @@ async function handleIncomingWhatsapp(item) {
     return;
   }
 
-  const parsed = parseMessage(body);
+  const parsed = parseMessage(body, categorias, metas);
   if (!parsed) {
     const replyText = 'No encontré un monto en ese mensaje. Probá algo como "Gasté 5000 en nafta" o "Cobré el sueldo 450000".';
+    await wsp.sendText(sender, replyText);
+    await logWspTurn(user.id, 'user', body);
+    await logWspTurn(user.id, 'assistant', replyText);
+    return;
+  }
+
+  if (parsed.tipo === 'aporte_meta') {
+    const goal = await matchGoalByName(hh.id, parsed.meta);
+    let replyText;
+    if (!goal) {
+      replyText = `No encontré ninguna meta de ahorro parecida a "${parsed.meta}". Creála primero desde el panel.`;
+    } else {
+      const now = new Date().toISOString();
+      await db.run(
+        `INSERT INTO savings_contributions (goal_id, household_id, owner_user_id, amount, description, occurred_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [goal.id, hh.id, user.id, parsed.amount, parsed.description, now.slice(0, 10), now]
+      );
+      const total = await currentAmountOfGoal(goal.id);
+      replyText = `✅ Aporte a "${goal.name}": ${money(parsed.amount)} (llevás ${money(total)} de ${money(Number(goal.target_amount))}).`;
+    }
     await wsp.sendText(sender, replyText);
     await logWspTurn(user.id, 'user', body);
     await logWspTurn(user.id, 'assistant', replyText);
@@ -460,6 +536,22 @@ async function handleAiAcciones(sender, user, hh, acciones, history) {
       if (a.tipo === 'gasto') await checkBudgetAlert(hh, a.categoria);
       const label = a.tipo === 'gasto' ? 'Gasto registrado' : 'Ingreso registrado';
       confirmaciones.push(`✅ ${label}: ${money(amount)} en ${a.categoria} (${a.descripcion})`);
+    } else if (a.tipo === 'aporte_meta') {
+      const goal = await matchGoalByName(hh.id, a.meta);
+      if (!goal) {
+        confirmaciones.push(`No encontré ninguna meta de ahorro parecida a "${a.meta}". Creála primero desde el panel.`);
+      } else {
+        const now2 = new Date().toISOString();
+        await db.run(
+          `INSERT INTO savings_contributions (goal_id, household_id, owner_user_id, amount, description, occurred_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [goal.id, hh.id, user.id, a.monto, a.descripcion, now2.slice(0, 10), now2]
+        );
+        const total = await currentAmountOfGoal(goal.id);
+        confirmaciones.push(
+          `✅ Aporte a "${goal.name}": ${money(a.monto)} (llevás ${money(total)} de ${money(Number(goal.target_amount))})`
+        );
+      }
     } else if (a.tipo === 'reunion') {
       await db.run(
         'INSERT INTO meetings (household_id, owner_user_id, title, when_at, notes, remind_offset_minutes, notified) VALUES (?, ?, ?, ?, ?, ?, 0)',
@@ -848,6 +940,13 @@ async function start() {
         'Mercado Pago',
         'Cuenta personal',
       ]);
+      for (let i = 0; i < db.DEFAULT_CATEGORIES.length; i++) {
+        await db.run('INSERT INTO categories (household_id, name, position) VALUES (?, ?, ?)', [
+          hhId,
+          db.DEFAULT_CATEGORIES[i],
+          i,
+        ]);
+      }
 
       req.session.userId = userId;
       res.json({ ok: true });
@@ -1210,6 +1309,12 @@ async function start() {
         [hh.id]
       );
 
+      // ---- categorías de gasto propias del hogar (ver /api/categories) ----
+      const categoriasConfig = await db.all(
+        'SELECT id, name FROM categories WHERE household_id = ? ORDER BY position ASC, id ASC',
+        [hh.id]
+      );
+
       // ---- gastos recurrentes ----
       const recurringRaw = await db.all(
         'SELECT * FROM recurring_expenses WHERE household_id = ? AND active = 1 ORDER BY day_of_month ASC',
@@ -1223,6 +1328,34 @@ async function start() {
         day_of_month: r.day_of_month,
         next_due_date: nextMonthlyOccurrence(r.day_of_month),
       }));
+
+      // ---- metas de ahorro (Fase 3) ----  el progreso de cada una se calcula
+      // acá mismo sumando sus aportes, nunca se guarda como columna aparte.
+      const goalsRaw = await db.all('SELECT * FROM savings_goals WHERE household_id = ? ORDER BY created_at ASC, id ASC', [
+        hh.id,
+      ]);
+      const contribRaw = await db.all(
+        'SELECT * FROM savings_contributions WHERE household_id = ? ORDER BY occurred_at DESC, id DESC',
+        [hh.id]
+      );
+      const savingsGoals = goalsRaw.map((g) => {
+        const contributions = contribRaw.filter((c) => c.goal_id === g.id);
+        const current_amount = contributions.reduce((s, c) => s + Number(c.amount), 0);
+        return {
+          id: g.id,
+          name: g.name,
+          target_amount: Number(g.target_amount),
+          target_date: g.target_date,
+          current_amount,
+          contributions: contributions.slice(0, 8).map((c) => ({
+            id: c.id,
+            amount: Number(c.amount),
+            description: c.description,
+            occurred_at: c.occurred_at,
+            owner_user_id: c.owner_user_id,
+          })),
+        };
+      });
 
       res.json({
         household: { id: hh.id, name: hh.name, type: hh.type, invite_code: hh.invite_code },
@@ -1243,6 +1376,8 @@ async function start() {
         settle_up: settleUp,
         net_worth_history: netWorthHistory.map((r) => ({ month_key: r.month_key, patrimonio: Number(r.patrimonio) })),
         recurring,
+        categorias_config: categoriasConfig,
+        savings_goals: savingsGoals,
       });
     } catch (err) {
       next(err);
@@ -1257,7 +1392,8 @@ async function start() {
     try {
       const hh = await currentHousehold(req.session.userId);
       const { category, monthly_limit } = req.body || {};
-      if (!category || !CATEGORIAS.includes(category)) {
+      const categorias = await categoryNamesOf(hh.id);
+      if (!category || !categorias.includes(category)) {
         return res.status(400).json({ error: 'categoría inválida' });
       }
       const existing = await db.get('SELECT id FROM budgets WHERE household_id = ? AND category = ?', [
@@ -1293,10 +1429,12 @@ async function start() {
       if (!description || !amt || amt <= 0 || !day || day < 1 || day > 28) {
         return res.status(400).json({ error: 'faltan datos o day_of_month fuera de 1-28' });
       }
+      const categorias = await categoryNamesOf(hh.id);
+      const safeCategory = categorias.includes(category) ? category : categorias[categorias.length - 1] || 'Otros';
       await db.run(
         `INSERT INTO recurring_expenses (household_id, owner_user_id, description, category, amount, day_of_month, active)
          VALUES (?, ?, ?, ?, ?, ?, 1)`,
-        [hh.id, owner_user_id || null, description, CATEGORIAS.includes(category) ? category : 'Otros', amt, day]
+        [hh.id, owner_user_id || null, description, safeCategory, amt, day]
       );
       res.json({ ok: true });
     } catch (err) {
@@ -1313,6 +1451,213 @@ async function start() {
       ]);
       if (!row) return res.status(404).json({ error: 'no encontrado' });
       await db.run('UPDATE recurring_expenses SET active = ? WHERE id = ?', [row.active ? 0 : 1, row.id]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---------- categorías de gasto (propias de cada hogar) ----------
+  function cleanCategoryName(raw) {
+    return String(raw || '').trim().slice(0, 40);
+  }
+
+  app.post('/api/categories', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const name = cleanCategoryName(req.body && req.body.name);
+      if (!name) return res.status(400).json({ error: 'Falta el nombre de la categoría' });
+      if (name.toLowerCase() === 'ingreso') {
+        return res.status(400).json({ error: '"Ingreso" es una categoría reservada para los ingresos' });
+      }
+      const existing = await categoryNamesOf(hh.id);
+      if (existing.some((c) => c.toLowerCase() === name.toLowerCase())) {
+        return res.status(400).json({ error: 'Ya existe una categoría con ese nombre' });
+      }
+      await db.run('INSERT INTO categories (household_id, name, position) VALUES (?, ?, ?)', [
+        hh.id,
+        name,
+        existing.length,
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Renombrar actualiza también los movimientos, presupuestos y gastos
+  // recurrentes que ya usaban el nombre viejo — si no, quedarían con una
+  // categoría "fantasma" que ya no aparece en ningún desplegable.
+  app.put('/api/categories/:id', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const row = await db.get('SELECT * FROM categories WHERE id = ? AND household_id = ?', [req.params.id, hh.id]);
+      if (!row) return res.status(404).json({ error: 'Categoría no encontrada' });
+
+      const name = cleanCategoryName(req.body && req.body.name);
+      if (!name) return res.status(400).json({ error: 'Falta el nombre de la categoría' });
+      if (name.toLowerCase() === 'ingreso') {
+        return res.status(400).json({ error: '"Ingreso" es una categoría reservada para los ingresos' });
+      }
+      const others = await db.all('SELECT name FROM categories WHERE household_id = ? AND id != ?', [hh.id, row.id]);
+      if (others.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+        return res.status(400).json({ error: 'Ya existe una categoría con ese nombre' });
+      }
+
+      const oldName = row.name;
+      await db.run('UPDATE categories SET name = ? WHERE id = ?', [name, row.id]);
+      if (oldName !== name) {
+        await db.run('UPDATE transactions SET category = ? WHERE household_id = ? AND category = ?', [
+          name,
+          hh.id,
+          oldName,
+        ]);
+        await db.run('UPDATE budgets SET category = ? WHERE household_id = ? AND category = ?', [name, hh.id, oldName]);
+        await db.run('UPDATE recurring_expenses SET category = ? WHERE household_id = ? AND category = ?', [
+          name,
+          hh.id,
+          oldName,
+        ]);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/categories/:id', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const row = await db.get('SELECT * FROM categories WHERE id = ? AND household_id = ?', [req.params.id, hh.id]);
+      if (!row) return res.status(404).json({ error: 'Categoría no encontrada' });
+
+      const totalCats = await db.get('SELECT COUNT(*) AS n FROM categories WHERE household_id = ?', [hh.id]);
+      if (Number(totalCats.n) <= 1) {
+        return res.status(400).json({ error: 'No podés borrar la única categoría que te queda' });
+      }
+      const budgetUsing = await db.get('SELECT 1 FROM budgets WHERE household_id = ? AND category = ?', [
+        hh.id,
+        row.name,
+      ]);
+      if (budgetUsing) {
+        return res.status(400).json({ error: 'Hay un presupuesto usando esta categoría — borralo o cambiale la categoría primero' });
+      }
+      const recurringUsing = await db.get(
+        'SELECT 1 FROM recurring_expenses WHERE household_id = ? AND category = ? AND active = 1',
+        [hh.id, row.name]
+      );
+      if (recurringUsing) {
+        return res
+          .status(400)
+          .json({ error: 'Hay un gasto recurrente usando esta categoría — desactivalo o cambiale la categoría primero' });
+      }
+
+      await db.run('DELETE FROM categories WHERE id = ?', [row.id]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ---------- metas de ahorro (Fase 3) ----------
+  // El progreso de cada meta se alimenta a mano con aportes (ver
+  // /api/goals/:id/contributions) — ninguna meta está atada al saldo de una
+  // cuenta, así que crear o borrar una meta nunca toca accounts/transactions.
+
+  function validGoalFields(body) {
+    const name = String(body?.name || '').trim().slice(0, 60);
+    const targetAmount = Number(body?.target_amount);
+    const targetDate = body?.target_date ? String(body.target_date).slice(0, 10) : null;
+    if (!name) return { error: 'Ingresá un nombre para la meta' };
+    if (!targetAmount || targetAmount <= 0) return { error: 'El monto objetivo tiene que ser mayor a 0' };
+    return { name, targetAmount, targetDate };
+  }
+
+  app.post('/api/goals', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const fields = validGoalFields(req.body);
+      if (fields.error) return res.status(400).json({ error: fields.error });
+      const now = new Date().toISOString();
+      await db.run('INSERT INTO savings_goals (household_id, name, target_amount, target_date, created_at) VALUES (?, ?, ?, ?, ?)', [
+        hh.id,
+        fields.name,
+        fields.targetAmount,
+        fields.targetDate,
+        now,
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/goals/:id', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const goal = await db.get('SELECT * FROM savings_goals WHERE id = ? AND household_id = ?', [req.params.id, hh.id]);
+      if (!goal) return res.status(404).json({ error: 'Meta no encontrada' });
+      const fields = validGoalFields(req.body);
+      if (fields.error) return res.status(400).json({ error: fields.error });
+      await db.run('UPDATE savings_goals SET name = ?, target_amount = ?, target_date = ? WHERE id = ?', [
+        fields.name,
+        fields.targetAmount,
+        fields.targetDate,
+        goal.id,
+      ]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/goals/:id', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const goal = await db.get('SELECT * FROM savings_goals WHERE id = ? AND household_id = ?', [req.params.id, hh.id]);
+      if (!goal) return res.status(404).json({ error: 'Meta no encontrada' });
+      await db.run('DELETE FROM savings_contributions WHERE goal_id = ?', [goal.id]);
+      await db.run('DELETE FROM savings_goals WHERE id = ?', [goal.id]);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/goals/:id/contributions', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const goal = await db.get('SELECT * FROM savings_goals WHERE id = ? AND household_id = ?', [req.params.id, hh.id]);
+      if (!goal) return res.status(404).json({ error: 'Meta no encontrada' });
+      const amount = Number(req.body?.amount);
+      if (!amount || amount <= 0) return res.status(400).json({ error: 'El monto del aporte tiene que ser mayor a 0' });
+      const description = req.body?.description ? String(req.body.description).trim().slice(0, 200) : null;
+      const occurredAt = req.body?.occurred_at
+        ? String(req.body.occurred_at).slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+      const now = new Date().toISOString();
+      await db.run(
+        `INSERT INTO savings_contributions (goal_id, household_id, owner_user_id, amount, description, occurred_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [goal.id, hh.id, req.session.userId, amount, description, occurredAt, now]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/goals/:id/contributions/:cid', requireAuth, async (req, res, next) => {
+    try {
+      const hh = await currentHousehold(req.session.userId);
+      const goal = await db.get('SELECT * FROM savings_goals WHERE id = ? AND household_id = ?', [req.params.id, hh.id]);
+      if (!goal) return res.status(404).json({ error: 'Meta no encontrada' });
+      const contrib = await db.get('SELECT * FROM savings_contributions WHERE id = ? AND goal_id = ?', [
+        req.params.cid,
+        goal.id,
+      ]);
+      if (!contrib) return res.status(404).json({ error: 'Aporte no encontrado' });
+      await db.run('DELETE FROM savings_contributions WHERE id = ?', [contrib.id]);
       res.json({ ok: true });
     } catch (err) {
       next(err);

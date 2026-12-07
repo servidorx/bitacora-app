@@ -56,7 +56,9 @@
       { href: '#sec-dashboard', label: 'Dashboard', ic: 'bar-chart-3' },
       { href: '#sec-movimientos', label: 'Movimientos', ic: 'receipt' },
       { href: '#sec-presupuestos', label: 'Presupuestos', ic: 'target' },
+      { href: '#sec-metas', label: 'Metas de ahorro', ic: 'piggy-bank' },
       { href: '#sec-tarjetas', label: 'Tarjetas', ic: 'credit-card' },
+      { href: '#sec-categorias', label: 'Categorías', ic: 'folder-open' },
       { href: '#sec-recordatorios', label: 'Recordatorios', ic: 'bell' },
     ];
     document.querySelector('.side-nav').innerHTML = SIDE_LINKS.map((l, i) => `
@@ -72,7 +74,6 @@
       const v = Math.round(n);
       return (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('es-AR');
     }
-    const BUDGET_CATEGORIES = ['Vivienda', 'Supermercado', 'Transporte', 'Salud', 'Servicios', 'Ocio', 'Otros'];
     const PERSON_COLORS = [
       { bg: 'var(--p-a-soft)', fg: 'var(--p-a)' },
       { bg: 'var(--p-b-soft)', fg: 'var(--p-b)' },
@@ -232,7 +233,7 @@
                   <label>Categoría</label>
                   <input type="text" id="mov-categoria" list="mov-categorias" required>
                   <datalist id="mov-categorias">
-                    ${[...new Set(dash.categorias.map((c) => c.category).concat(['Ingreso', 'Vivienda', 'Supermercado', 'Transporte', 'Salud', 'Ocio', 'Servicios', 'Otros']))]
+                    ${[...new Set(dash.categorias.map((c) => c.category).concat(['Ingreso'], dash.categorias_config.map((c) => c.name)))]
                       .map((c) => `<option value="${c}">`)
                       .join('')}
                   </datalist>
@@ -331,7 +332,7 @@
                 <div class="field">
                   <label>Categoría</label>
                   <select id="budget-categoria">
-                    ${BUDGET_CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join('')}
+                    ${dash.categorias_config.map((c) => `<option value="${c.name}">${c.name}</option>`).join('')}
                   </select>
                 </div>
                 <div class="field"><label>Tope mensual</label><input type="number" id="budget-limit" min="0" step="1" required></div>
@@ -376,6 +377,114 @@
           </div>
         </section>
 
+        <section class="card full" id="sec-metas">
+          <div class="card-head">
+            <h2>${iconBadge('piggy-bank','mint',15)} Metas de ahorro</h2>
+            <div style="display:flex; align-items:center; gap:0.6rem;">
+              <span class="sub">Aportes a mano</span>
+              <button type="button" class="iconbtn" id="btn-toggle-addgoal" title="Agregar meta">${icon('plus',14)}</button>
+            </div>
+          </div>
+
+          <form id="form-addgoal" class="addform" hidden>
+            <div class="row2">
+              <div class="field"><label>Nombre</label><input type="text" id="goal-nombre" maxlength="60" required></div>
+              <div class="field"><label>Monto objetivo</label><input type="number" id="goal-target" min="1" step="1" required></div>
+            </div>
+            <div class="field"><label>Fecha objetivo (opcional)</label><input type="date" id="goal-fecha"></div>
+            <div class="errmsg" id="goal-err"></div>
+            <div class="actions">
+              <button type="submit" class="btn" id="goal-submit-btn">Guardar meta</button>
+              <button type="button" class="btn ghost" id="btn-cancel-addgoal">Cancelar</button>
+            </div>
+          </form>
+
+          <div class="card-grid">
+            ${dash.savings_goals
+              .map((g) => {
+                const pct = Math.min(100, Math.round((g.current_amount / g.target_amount) * 100));
+                const reached = g.current_amount >= g.target_amount;
+                return `
+              <div class="ccard goal-card" data-id="${g.id}">
+                <div class="cc-name" style="justify-content:space-between;">
+                  <span style="display:flex; align-items:center; gap:0.5rem; min-width:0;">${iconBadge('piggy-bank','mint',14)}<span class="goal-name-text" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${g.name}</span></span>
+                  <span class="mov-actions">
+                    <button type="button" class="iconbtn sm goal-edit" title="Editar">${icon('pencil', 12)}</button>
+                    <button type="button" class="iconbtn sm goal-del" title="Eliminar">${icon('trash-2', 12)}</button>
+                  </span>
+                </div>
+                <div class="cat-track"><div class="cat-fill" style="width:${pct}%;${reached ? ' background:var(--good);' : ''}"></div></div>
+                <div class="cc-row"><span>${money(g.current_amount)} de ${money(g.target_amount)}</span><span>${pct}%</span></div>
+                ${g.target_date ? `<div class="cc-row"><span>Fecha objetivo</span><b class="mono">${g.target_date}</b></div>` : ''}
+                ${reached ? `<div class="note" style="margin:0.2rem 0 0;">${icon('check', 13)} ¡Meta cumplida!</div>` : ''}
+                <button type="button" class="btn ghost goal-addcontrib-toggle" style="margin-top:0.3rem; width:auto; align-self:flex-start; padding:0.35rem 0.7rem; font-size:0.76rem;">${icon('plus', 12)} Agregar aporte</button>
+                <form class="addform goal-contrib-form" hidden style="margin-top:0.5rem;">
+                  <div class="row2">
+                    <div class="field"><label>Monto</label><input type="number" class="gc-amount" min="1" step="1" required></div>
+                    <div class="field"><label>Nota (opcional)</label><input type="text" class="gc-desc" maxlength="80"></div>
+                  </div>
+                  <div class="errmsg gc-err"></div>
+                  <div class="actions">
+                    <button type="submit" class="btn">Guardar aporte</button>
+                    <button type="button" class="btn ghost goal-contrib-cancel">Cancelar</button>
+                  </div>
+                </form>
+                ${
+                  g.contributions.length
+                    ? `<div class="goal-contrib-list">${g.contributions
+                        .map(
+                          (c) => `
+                  <div class="mov-row" data-id="${c.id}">
+                    <span class="mv-l">${iconBadge('piggy-bank', 'mint', 12)}${who(membersById[c.owner_user_id], c.owner_user_id)}<span><span class="mv-d">${c.occurred_at.slice(5, 10)}</span>${c.description || 'Aporte'}</span></span>
+                    <span class="mv-right">
+                      <span class="mv-v pos">${money(c.amount)}</span>
+                      <span class="mov-actions"><button type="button" class="iconbtn sm goal-contrib-del" title="Eliminar">${icon('trash-2', 12)}</button></span>
+                    </span>
+                  </div>`
+                        )
+                        .join('')}</div>`
+                    : ''
+                }
+              </div>`;
+              })
+              .join('') || '<div class="note">Todavía no creaste ninguna meta de ahorro.</div>'}
+          </div>
+        </section>
+
+        <section class="card full" id="sec-categorias">
+          <div class="card-head">
+            <h2>${iconBadge('folder-open','amber',15)} Categorías</h2>
+            <div style="display:flex; align-items:center; gap:0.6rem;">
+              <span class="sub">Para movimientos, presupuestos y recurrentes</span>
+              <button type="button" class="iconbtn" id="btn-toggle-addcat" title="Agregar categoría">${icon('plus',14)}</button>
+            </div>
+          </div>
+
+          <form id="form-addcat" class="addform" hidden>
+            <div class="field"><label>Nombre</label><input type="text" id="cat-nombre" maxlength="40" required></div>
+            <div class="errmsg" id="cat-err"></div>
+            <div class="actions">
+              <button type="submit" class="btn">Guardar categoría</button>
+              <button type="button" class="btn ghost" id="btn-cancel-addcat">Cancelar</button>
+            </div>
+          </form>
+
+          <div class="cat-manage-list">
+            ${dash.categorias_config
+              .map(
+                (c) => `
+              <div class="cat-manage-row" data-id="${c.id}">
+                <span class="cmr-name">${c.name}</span>
+                <span class="mov-actions">
+                  <button type="button" class="iconbtn sm cat-edit" title="Renombrar">${icon('pencil', 13)}</button>
+                  <button type="button" class="iconbtn sm cat-del" title="Eliminar">${icon('trash-2', 13)}</button>
+                </span>
+              </div>`
+              )
+              .join('') || '<div class="note">Todavía no tenés categorías cargadas.</div>'}
+          </div>
+        </section>
+
         <section class="card full">
           <div class="card-head"><h2>${iconBadge('trending-up','mint',15)} Patrimonio en el tiempo</h2><span class="sub">Fin de cada mes</span></div>
           ${(() => {
@@ -416,7 +525,7 @@
             <div class="row2">
               <div class="field">
                 <label>Categoría</label>
-                <select id="rec-categoria">${BUDGET_CATEGORIES.map((c) => `<option value="${c}">${c}</option>`).join('')}</select>
+                <select id="rec-categoria">${dash.categorias_config.map((c) => `<option value="${c.name}">${c.name}</option>`).join('')}</select>
               </div>
               <div class="field"><label>Día del mes (1 a 28)</label><input type="number" id="rec-dia" min="1" max="28" required></div>
             </div>
@@ -898,6 +1007,248 @@
         row.addEventListener('click', async () => {
           await fetch(`/api/recurring/${row.dataset.id}/toggle`, { method: 'POST' });
           load();
+        });
+      });
+
+      // ---------- agregar / renombrar / borrar categorías ----------
+      const formAddCat = document.getElementById('form-addcat');
+      const btnToggleAddCat = document.getElementById('btn-toggle-addcat');
+      const btnCancelAddCat = document.getElementById('btn-cancel-addcat');
+      const catErr = document.getElementById('cat-err');
+
+      btnToggleAddCat.addEventListener('click', () => {
+        formAddCat.hidden = !formAddCat.hidden;
+        if (!formAddCat.hidden) document.getElementById('cat-nombre').focus();
+      });
+      btnCancelAddCat.addEventListener('click', () => {
+        formAddCat.reset();
+        catErr.textContent = '';
+        formAddCat.hidden = true;
+      });
+      formAddCat.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        catErr.textContent = '';
+        const name = document.getElementById('cat-nombre').value.trim();
+        if (!name) {
+          catErr.textContent = 'Ingresá un nombre.';
+          return;
+        }
+        try {
+          const r = await fetch('/api/categories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar la categoría');
+          load();
+        } catch (ex) {
+          catErr.textContent = ex.message;
+        }
+      });
+
+      root.querySelectorAll('.cat-edit').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.cat-manage-row');
+          const c = dash.categorias_config.find((x) => String(x.id) === row.dataset.id);
+          if (!c) return;
+          row.innerHTML = `
+            <input type="text" id="cat-rename-input" maxlength="40">
+            <span class="mov-actions">
+              <button type="button" class="btn ghost" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem;" id="cat-rename-cancel">Cancelar</button>
+              <button type="button" class="btn" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem;" id="cat-rename-save">Guardar</button>
+            </span>`;
+          const input = row.querySelector('#cat-rename-input');
+          input.value = c.name; // se asigna como propiedad, no como atributo, para no romper nada si el nombre tiene comillas
+          input.focus();
+          input.select();
+          row.querySelector('#cat-rename-cancel').addEventListener('click', () => load());
+          const save = async () => {
+            const newName = input.value.trim();
+            if (!newName) return;
+            await fetch(`/api/categories/${c.id}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: newName }),
+            });
+            load();
+          };
+          row.querySelector('#cat-rename-save').addEventListener('click', save);
+          input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); save(); }
+          });
+        });
+      });
+
+      root.querySelectorAll('.cat-del').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.cat-manage-row');
+          const c = dash.categorias_config.find((x) => String(x.id) === row.dataset.id);
+          if (!c) return;
+          row.innerHTML = `
+            <span class="cmr-name" style="color:var(--critical);">¿Eliminar "${c.name}"?</span>
+            <span class="mov-actions">
+              <button type="button" class="btn ghost" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem;" id="cat-del-cancel">Cancelar</button>
+              <button type="button" class="btn" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem; background:var(--critical);" id="cat-del-confirm">Eliminar</button>
+            </span>`;
+          row.querySelector('#cat-del-cancel').addEventListener('click', () => load());
+          row.querySelector('#cat-del-confirm').addEventListener('click', async () => {
+            const r = await fetch(`/api/categories/${c.id}`, { method: 'DELETE' });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              row.innerHTML = `<span class="cmr-name" style="color:var(--critical);">${data.error || 'No se pudo borrar'}</span>`;
+              setTimeout(load, 2200);
+              return;
+            }
+            load();
+          });
+        });
+      });
+
+      // ---------- agregar / editar / borrar metas de ahorro, y sus aportes ----------
+      const formAddGoal = document.getElementById('form-addgoal');
+      const btnToggleAddGoal = document.getElementById('btn-toggle-addgoal');
+      const btnCancelAddGoal = document.getElementById('btn-cancel-addgoal');
+      const goalErr = document.getElementById('goal-err');
+      const goalSubmitBtn = document.getElementById('goal-submit-btn');
+      let editingGoalId = null;
+
+      function resetGoalForm() {
+        editingGoalId = null;
+        formAddGoal.reset();
+        goalErr.textContent = '';
+        goalSubmitBtn.textContent = 'Guardar meta';
+      }
+
+      btnToggleAddGoal.addEventListener('click', () => {
+        if (!formAddGoal.hidden && editingGoalId === null) {
+          formAddGoal.hidden = true;
+          return;
+        }
+        resetGoalForm();
+        formAddGoal.hidden = false;
+        document.getElementById('goal-nombre').focus();
+      });
+      btnCancelAddGoal.addEventListener('click', () => {
+        resetGoalForm();
+        formAddGoal.hidden = true;
+      });
+      formAddGoal.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        goalErr.textContent = '';
+        const body = {
+          name: document.getElementById('goal-nombre').value.trim(),
+          target_amount: document.getElementById('goal-target').value,
+          target_date: document.getElementById('goal-fecha').value || null,
+        };
+        try {
+          const url = editingGoalId ? `/api/goals/${editingGoalId}` : '/api/goals';
+          const method = editingGoalId ? 'PUT' : 'POST';
+          const r = await fetch(url, {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data.error || 'No se pudo guardar la meta');
+          resetGoalForm();
+          load();
+        } catch (ex) {
+          goalErr.textContent = ex.message;
+        }
+      });
+
+      root.querySelectorAll('.goal-edit').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const card = btn.closest('.goal-card');
+          const g = dash.savings_goals.find((x) => String(x.id) === card.dataset.id);
+          if (!g) return;
+          editingGoalId = g.id;
+          document.getElementById('goal-nombre').value = g.name;
+          document.getElementById('goal-target').value = g.target_amount;
+          document.getElementById('goal-fecha').value = g.target_date || '';
+          goalSubmitBtn.textContent = 'Guardar cambios';
+          goalErr.textContent = '';
+          formAddGoal.hidden = false;
+          formAddGoal.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+      });
+
+      root.querySelectorAll('.goal-del').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const card = btn.closest('.goal-card');
+          const g = dash.savings_goals.find((x) => String(x.id) === card.dataset.id);
+          if (!g) return;
+          card.innerHTML = `
+            <div class="note" style="margin:0; color:var(--critical);">¿Eliminar la meta "${g.name}" y todos sus aportes?</div>
+            <div class="mov-actions" style="justify-content:flex-end;">
+              <button type="button" class="btn ghost" style="width:auto; padding:0.35rem 0.75rem; font-size:0.78rem;" id="goal-del-cancel">Cancelar</button>
+              <button type="button" class="btn" style="width:auto; padding:0.35rem 0.75rem; font-size:0.78rem; background:var(--critical);" id="goal-del-confirm">Eliminar</button>
+            </div>`;
+          card.querySelector('#goal-del-cancel').addEventListener('click', () => load());
+          card.querySelector('#goal-del-confirm').addEventListener('click', async () => {
+            await fetch(`/api/goals/${g.id}`, { method: 'DELETE' });
+            load();
+          });
+        });
+      });
+
+      root.querySelectorAll('.goal-addcontrib-toggle').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const card = btn.closest('.goal-card');
+          const form = card.querySelector('.goal-contrib-form');
+          form.hidden = !form.hidden;
+          if (!form.hidden) form.querySelector('.gc-amount').focus();
+        });
+      });
+
+      root.querySelectorAll('.goal-contrib-cancel').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const form = btn.closest('.goal-contrib-form');
+          form.reset();
+          form.querySelector('.gc-err').textContent = '';
+          form.hidden = true;
+        });
+      });
+
+      root.querySelectorAll('.goal-contrib-form').forEach((form) => {
+        form.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const card = form.closest('.goal-card');
+          const errBox = form.querySelector('.gc-err');
+          errBox.textContent = '';
+          const amount = form.querySelector('.gc-amount').value;
+          const description = form.querySelector('.gc-desc').value.trim() || null;
+          try {
+            const r = await fetch(`/api/goals/${card.dataset.id}/contributions`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ amount, description }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(data.error || 'No se pudo guardar el aporte');
+            load();
+          } catch (ex) {
+            errBox.textContent = ex.message;
+          }
+        });
+      });
+
+      root.querySelectorAll('.goal-contrib-del').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.mov-row');
+          const card = btn.closest('.goal-card');
+          row.innerHTML = `
+            <span class="mv-l" style="color:var(--critical);">${icon('trash-2', 13)} ¿Eliminar este aporte?</span>
+            <span class="mov-actions">
+              <button type="button" class="btn ghost" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem;" id="gc-del-cancel">Cancelar</button>
+              <button type="button" class="btn" style="width:auto; padding:0.3rem 0.65rem; font-size:0.74rem; background:var(--critical);" id="gc-del-confirm">Eliminar</button>
+            </span>`;
+          row.querySelector('#gc-del-cancel').addEventListener('click', () => load());
+          row.querySelector('#gc-del-confirm').addEventListener('click', async () => {
+            await fetch(`/api/goals/${card.dataset.id}/contributions/${row.dataset.id}`, { method: 'DELETE' });
+            load();
+          });
         });
       });
     }

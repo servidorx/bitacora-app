@@ -12,6 +12,16 @@ const INGRESO_WORDS = [
   'transferencia recibida', 'me transfirieron',
 ];
 
+// Palabras que sugieren que el mensaje es un aporte a una meta de ahorro
+// (Fase 3) y no un gasto común. Se exige además que el mensaje mencione el
+// nombre de una meta real del hogar (ver matchGoal) — si no, nunca se
+// interpreta como aporte, para no confundir un gasto cualquiera con un
+// aporte solo porque dice "ahorré" o "guardé".
+const APORTE_WORDS = [
+  'meta', 'ahorro', 'ahorre', 'ahorré', 'aporte', 'aporté', 'aporto',
+  'junte', 'junté', 'guarde', 'guardé', 'puse',
+];
+
 const CATEGORY_RULES = [
   { category: 'Vivienda', words: ['alquiler', 'expensas', 'expensa'] },
   { category: 'Supermercado', words: ['super', 'supermercado', 'almacen', 'almacén', 'verduleria', 'verdulería', 'comida', 'almuerzo', 'cena', 'delivery', 'rappi', 'pedidosya'] },
@@ -52,6 +62,19 @@ function extractAmount(text) {
   return Math.round(n);
 }
 
+// Las reglas de arriba apuntan a los nombres de categoría de siempre
+// (Vivienda, Supermercado, etc.), pero cada hogar las puede haber renombrado
+// o borrado (ver /api/categories en server.js). Si la que adivinó esta regla
+// ya no existe para ese hogar, cae a "Otros" (o a la que haga de "Otros" en
+// su lista, o a la última que tengan) en vez de guardar una categoría que no
+// está en sus desplegables.
+function resolveCategoryForHousehold(guessed, categorias) {
+  if (!categorias || categorias.length === 0) return guessed;
+  if (categorias.includes(guessed)) return guessed;
+  const otros = categorias.find((c) => c.toLowerCase() === 'otros');
+  return otros || categorias[categorias.length - 1];
+}
+
 function guessCategory(normalizedText) {
   for (const rule of CATEGORY_RULES) {
     if (rule.words.some((w) => normalizedText.includes(normalize(w)))) return rule.category;
@@ -63,19 +86,55 @@ function guessTipo(normalizedText) {
   return INGRESO_WORDS.some((w) => normalizedText.includes(normalize(w))) ? 'ingreso' : 'gasto';
 }
 
+function guessIsAporte(normalizedText) {
+  return APORTE_WORDS.some((w) => normalizedText.includes(normalize(w)));
+}
+
+// Busca si el mensaje menciona el nombre de alguna meta de ahorro del hogar.
+// Se prueban primero los nombres más largos para no hacer un match parcial
+// de una meta corta que resulte ser substring de otra más específica.
+function matchGoal(normalizedText, metas) {
+  if (!metas || !metas.length) return null;
+  const sorted = [...metas].sort((a, b) => b.length - a.length);
+  for (const m of sorted) {
+    const nm = normalize(m);
+    if (nm && normalizedText.includes(nm)) return m;
+  }
+  return null;
+}
+
 /**
  * @param {string} text mensaje tal cual lo mandó la persona por WhatsApp
- * @returns {{amount:number, category:string, description:string}|null}
+ * @param {string[]} [categorias] categorías de gasto propias del hogar; si no
+ *   se pasa, se usa la categoría adivinada tal cual (sirve para no romper
+ *   usos viejos/de test que no la necesitan).
+ * @param {string[]} [metas] nombres de las metas de ahorro propias del hogar
+ *   (ver /api/goals en server.js); si no se pasa, nunca se interpreta un
+ *   mensaje como aporte a una meta.
+ * @returns {{amount:number, category:string, description:string}|{tipo:'aporte_meta', amount:number, meta:string, description:string}|null}
  */
-function parseMessage(text) {
+function parseMessage(text, categorias, metas) {
   const clean = (text || '').trim();
   if (!clean) return null;
   const amount = extractAmount(clean);
   if (amount === null) return null;
 
   const normalized = normalize(clean);
+
+  if (guessIsAporte(normalized)) {
+    const goalName = matchGoal(normalized, metas);
+    if (goalName) {
+      const description = clean
+        .replace(AMOUNT_RE, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim() || goalName;
+      return { tipo: 'aporte_meta', amount, meta: goalName, description };
+    }
+  }
+
   const tipo = guessTipo(normalized);
-  const category = guessCategory(normalized);
+  const guessed = guessCategory(normalized);
+  const category = tipo === 'ingreso' ? 'Ingreso' : resolveCategoryForHousehold(guessed, categorias);
 
   // La descripción es el mensaje sin el número ni el signo $, para no
   // repetir el monto en el texto.
