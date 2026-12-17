@@ -46,10 +46,9 @@ async function sendText(to, body) {
       headers: { 'X-API-Key': KAPSO_API_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body } }),
     });
-    if (!r.ok) {
-      console.error('[wsp] Kapso respondió', r.status, await r.text().catch(() => ''));
-      return false;
-    }
+    const rawText = await r.text().catch(() => '');
+    console.log('[wsp] Kapso respondió al mandar a', to, '— status', r.status, '— body:', rawText);
+    if (!r.ok) return false;
     return true;
   } catch (err) {
     console.error('[wsp] Error mandando mensaje:', err);
