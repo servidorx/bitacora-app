@@ -31,6 +31,23 @@ function verifySignature(rawBody, signatureHeader) {
 }
 
 /**
+ * Los números argentinos de celular llegan en los webhooks de Kapso (y así
+ * quedan guardados en la base al vincular) sin el "9" que WhatsApp exige
+ * después del 54 — ej. "543544300673" en vez de "5493544300673". Mandar la
+ * respuesta a ese mismo número "tal cual" a veces lo acepta la API (devuelve
+ * 200 y un wamid) pero no llega a entregarse. Antes de mandar, siempre se
+ * corrige a formato "549...".
+ * @param {string} raw
+ */
+function toWhatsappId(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('54') && !digits.startsWith('549')) {
+    return '549' + digits.slice(2);
+  }
+  return digits;
+}
+
+/**
  * Manda un mensaje de texto por WhatsApp.
  * @param {string} to número de destino (como vino en el webhook, solo dígitos)
  * @param {string} body texto del mensaje
@@ -40,14 +57,15 @@ async function sendText(to, body) {
     console.warn('[wsp] KAPSO_API_KEY / KAPSO_PHONE_NUMBER_ID no configuradas todavía — no se mandó:', body);
     return false;
   }
+  const waId = toWhatsappId(to);
   try {
     const r = await fetch(`${KAPSO_BASE_URL}/v24.0/${KAPSO_PHONE_NUMBER_ID}/messages`, {
       method: 'POST',
       headers: { 'X-API-Key': KAPSO_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body } }),
+      body: JSON.stringify({ messaging_product: 'whatsapp', to: waId, type: 'text', text: { body } }),
     });
     const rawText = await r.text().catch(() => '');
-    console.log('[wsp] Kapso respondió al mandar a', to, '— status', r.status, '— body:', rawText);
+    console.log('[wsp] Kapso respondió al mandar a', waId, '— status', r.status, '— body:', rawText);
     if (!r.ok) return false;
     return true;
   } catch (err) {
