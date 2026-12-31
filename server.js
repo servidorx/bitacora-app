@@ -824,6 +824,16 @@ async function start() {
     console.error('[wsp] error arrancando la conexión de WhatsApp:', err);
   });
 
+  // El plan free de Render duerme el servicio después de 15 minutos sin
+  // pedidos — y como la conexión de WhatsApp necesita que el proceso esté
+  // vivo todo el tiempo para recibir mensajes al toque, hay que evitar que se
+  // duerma. Esto le pega a la propia web cada 10 minutos para que Render la
+  // vea siempre "en uso".
+  const SELF_PING_URL = process.env.RENDER_EXTERNAL_URL || 'https://bitacora-app-n28h.onrender.com';
+  setInterval(() => {
+    fetch(SELF_PING_URL).catch((err) => console.warn('[keepalive] no se pudo hacer ping:', err.message));
+  }, 10 * 60 * 1000).unref();
+
   // Chequeo periódico de avisos por WhatsApp (reuniones/recordatorios con
   // anticipación configurada) y de insights con IA (se regeneran como mucho
   // una vez por día por hogar, aunque este chequeo corra cada 10 minutos).
