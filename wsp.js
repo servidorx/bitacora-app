@@ -286,8 +286,12 @@ async function start(onIncomingMessage) {
           // tanto si escribiste a otra persona (no es un gasto para el bot)
           // como si te escribiste a vos mismo (el chat "Mensaje para mí
           // mismo", que si querés usar para cargar gastos). Solo este último
-          // caso nos interesa procesarlo.
-          const isSelfChat = sock && sock.user && areJidsSameUser(remoteJid, sock.user.id);
+          // caso nos interesa procesarlo. WhatsApp identifica "mi" cuenta de
+          // dos formas distintas (el número de toda la vida, y un "LID" más
+          // nuevo que a veces se usa para el chat con uno mismo), así que hay
+          // que comparar contra las dos.
+          const meIds = [sock && sock.user && sock.user.id, sock && sock.user && sock.user.lid].filter(Boolean);
+          const isSelfChat = meIds.some((id) => areJidsSameUser(remoteJid, id));
           if (waMessage.key.fromMe && !isSelfChat) continue;
 
           const extracted = extractIncoming(waMessage);
