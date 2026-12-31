@@ -800,25 +800,29 @@ async function markWebhookEventSeen(key) {
   }
 }
 
-async function handleWhatsappWebhookPayload(rawBody, eventHeader, idempotencyKey) {
-  const payload = JSON.parse(rawBody.toString('utf8'));
-  if (eventHeader && eventHeader !== 'whatsapp.message.received') return;
-  const items = payload.batch ? payload.data || [] : [payload];
-
-  const dedupeKey = idempotencyKey || (items[0] && items[0].message && items[0].message.id) || null;
+// Con Baileys no hay webhook HTTP: wsp.js nos llama esta función directo
+// cuando llega un mensaje nuevo por el socket de WhatsApp. Solo agrega la
+// deduplicación (por las dudas de que el mismo mensaje dispare el evento más
+// de una vez) antes de pasarlo a la lógica de siempre.
+async function handleIncomingWhatsappEvent(item) {
+  const dedupeKey = item.message && item.message.id;
   if (dedupeKey && (await markWebhookEventSeen(dedupeKey))) {
-    console.log('[wsp] entrega de webhook repetida, se ignora:', dedupeKey);
+    console.log('[wsp] mensaje repetido, se ignora:', dedupeKey);
     return;
   }
-
-  for (const item of items) {
-    await handleIncomingWhatsapp(item);
-  }
+  await handleIncomingWhatsapp(item);
 }
 
 async function start() {
   await db.init();
   await db.seedIfEmpty();
+
+  // Arranca la conexión de WhatsApp (Baileys). No bloquea el arranque del
+  // servidor: si todavía no se escaneó el QR, se conecta solo apenas se
+  // escanea desde /api/whatsapp/qr.
+  wsp.start(handleIncomingWhatsappEvent).catch((err) => {
+    console.error('[wsp] error arrancando la conexión de WhatsApp:', err);
+  });
 
   // Chequeo periódico de avisos por WhatsApp (reuniones/recordatorios con
   // anticipación configurada) y de insights con IA (se regeneran como mucho
@@ -855,19 +859,6 @@ async function start() {
     });
   }
 
-  // Este webhook necesita el body SIN parsear (para verificar la firma), así
-  // que va con su propio parser "raw" y antes del express.json() global.
-  app.post('/api/whatsapp/webhook', express.raw({ type: 'application/json' }), (req, res) => {
-    const signature = req.get('X-Webhook-Signature');
-    if (!wsp.verifySignature(req.body, signature)) {
-      return res.status(401).send('firma inválida');
-    }
-    res.status(200).send('ok');
-    handleWhatsappWebhookPayload(req.body, req.get('X-Webhook-Event'), req.get('X-Idempotency-Key')).catch((err) => {
-      console.error('Error procesando webhook de WhatsApp:', err);
-    });
-  });
-
   app.use(express.json());
   app.use(
     session({
@@ -884,6 +875,35 @@ async function start() {
     if (!req.session.userId) return res.status(401).json({ error: 'No autenticado' });
     next();
   }
+
+  // Página simple (solo para usuarios logueados) para vincular el WhatsApp:
+  // muestra el código QR mientras no está conectado, y se actualiza sola.
+  app.get('/api/whatsapp/qr', requireAuth, async (req, res) => {
+    const status = wsp.getStatus();
+    if (status.connected) {
+      return res.send(
+        '<html><body style="font-family:sans-serif;text-align:center;margin-top:3rem"><h2>WhatsApp ya está conectado ✅</h2></body></html>'
+      );
+    }
+    const dataUrl = await wsp.getQrDataUrl();
+    if (!dataUrl) {
+      return res.send(
+        '<html><head><meta http-equiv="refresh" content="3"></head>' +
+          '<body style="font-family:sans-serif;text-align:center;margin-top:3rem">' +
+          '<h2>Generando código QR…</h2><p>Esperá unos segundos, esta página se recarga sola.</p>' +
+          '</body></html>'
+      );
+    }
+    res.send(
+      '<html><head><meta http-equiv="refresh" content="20"></head>' +
+        '<body style="font-family:sans-serif;text-align:center;margin-top:3rem">' +
+        '<h2>Escaneá este código con WhatsApp</h2>' +
+        '<p>En tu teléfono: WhatsApp → Configuración → Dispositivos vinculados → Vincular un dispositivo</p>' +
+        `<img src="${dataUrl}" style="width:320px;height:320px" />` +
+        '<p style="color:#888">Esta página se actualiza sola cada 20 segundos.</p>' +
+        '</body></html>'
+    );
+  });
 
   async function currentHousehold(userId) {
     return db.get(
