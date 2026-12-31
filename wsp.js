@@ -20,6 +20,10 @@ let sock = null;
 let isReady = false;
 let latestQr = null;
 let starting = false;
+// Ids de los mensajes que mandamos nosotros mismos (sendText), para no
+// confundirlos con mensajes nuevos cuando llegan de vuelta por el evento de
+// mensajes — ver el porqué en el chat con uno mismo, más abajo.
+const sentIds = new Set();
 
 function configured() {
   return isReady;
@@ -175,8 +179,14 @@ async function start(onIncomingMessage) {
     starting = false;
     return;
   }
-  const { makeWASocket, makeCacheableSignalKeyStore, DisconnectReason, Browsers, fetchLatestBaileysVersion } =
-    baileysLib;
+  const {
+    makeWASocket,
+    makeCacheableSignalKeyStore,
+    DisconnectReason,
+    Browsers,
+    fetchLatestBaileysVersion,
+    areJidsSameUser,
+  } = baileysLib;
 
   const pool = new Pool({ connectionString: DATABASE_URL });
   const { state, saveCreds } = await makePgAuthState(pool, baileysLib);
@@ -249,9 +259,23 @@ async function start(onIncomingMessage) {
       if (type !== 'notify') return;
       for (const waMessage of messages) {
         try {
-          if (!waMessage.message || waMessage.key.fromMe) continue;
+          if (!waMessage.message) continue;
+
+          // Si el id es de un mensaje que mandamos nosotros (la respuesta del
+          // bot), nunca lo proceso de nuevo — si no, en el chat con uno mismo
+          // el bot terminaría contestándose a sí mismo en bucle.
+          if (sentIds.has(waMessage.key.id)) continue;
+
           const remoteJid = waMessage.key.remoteJid || '';
           if (remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') continue;
+
+          // "fromMe" quiere decir que lo mandó esta cuenta de WhatsApp — pasa
+          // tanto si escribiste a otra persona (no es un gasto para el bot)
+          // como si te escribiste a vos mismo (el chat "Mensaje para mí
+          // mismo", que si querés usar para cargar gastos). Solo este último
+          // caso nos interesa procesarlo.
+          const isSelfChat = sock && sock.user && areJidsSameUser(remoteJid, sock.user.id);
+          if (waMessage.key.fromMe && !isSelfChat) continue;
 
           const extracted = extractIncoming(waMessage);
           if (!extracted) continue;
@@ -290,7 +314,12 @@ async function sendText(to, body) {
   }
   const jid = `${toWhatsappId(to)}@s.whatsapp.net`;
   try {
-    await sock.sendMessage(jid, { text: body });
+    const sent = await sock.sendMessage(jid, { text: body });
+    if (sent && sent.key && sent.key.id) {
+      const id = sent.key.id;
+      sentIds.add(id);
+      setTimeout(() => sentIds.delete(id), 60 * 1000).unref();
+    }
     console.log('[wsp] Mensaje mandado a', jid);
     return true;
   } catch (err) {
