@@ -44,6 +44,22 @@ function toWhatsappId(raw) {
   return digits;
 }
 
+/**
+ * Inversa de toWhatsappId: los números de teléfono quedaron guardados en la
+ * base SIN el "9" (así los entregaba el webhook de Kapso en su momento), pero
+ * Baileys entrega los números argentinos con el "9" tal cual los maneja
+ * WhatsApp. Antes de buscar el número en la base hay que sacarle el "9" de
+ * nuevo, para que siga coincidiendo con lo ya guardado.
+ * @param {string} raw
+ */
+function fromWhatsappId(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.startsWith('549')) {
+    return '54' + digits.slice(3);
+  }
+  return digits;
+}
+
 // Logger "callado": Baileys por defecto usa pino y tira un montón de líneas
 // de debug. Acá solo se deja pasar warning/error para no inundar los logs
 // de Render.
@@ -256,19 +272,6 @@ async function start(onIncomingMessage) {
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      console.log(
-        '[wsp] messages.upsert — type:',
-        type,
-        '— cantidad:',
-        messages.length,
-        '—',
-        messages.map((m) => ({
-          id: m.key && m.key.id,
-          fromMe: m.key && m.key.fromMe,
-          remoteJid: m.key && m.key.remoteJid,
-          tieneMensaje: !!m.message,
-        }))
-      );
       if (type !== 'notify') return;
       for (const waMessage of messages) {
         try {
@@ -297,7 +300,11 @@ async function start(onIncomingMessage) {
           const extracted = extractIncoming(waMessage);
           if (!extracted) continue;
 
-          const from = remoteJid.split('@')[0];
+          // En el chat con uno mismo, remoteJid es el LID (no sirve para
+          // buscar el usuario en la base) — ahí hay que usar el número real
+          // de la cuenta en vez del remitente del mensaje.
+          const rawFrom = isSelfChat && sock.user && sock.user.id ? sock.user.id : remoteJid;
+          const from = fromWhatsappId(rawFrom.split('@')[0].split(':')[0]);
           const item = {
             message: {
               from,
