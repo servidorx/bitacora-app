@@ -175,13 +175,33 @@ async function start(onIncomingMessage) {
     starting = false;
     return;
   }
-  const { makeWASocket, makeCacheableSignalKeyStore, DisconnectReason, Browsers } = baileysLib;
+  const { makeWASocket, makeCacheableSignalKeyStore, DisconnectReason, Browsers, fetchLatestBaileysVersion } =
+    baileysLib;
 
   const pool = new Pool({ connectionString: DATABASE_URL });
   const { state, saveCreds } = await makePgAuthState(pool, baileysLib);
 
+  // La versión del protocolo de WhatsApp Web que trae baileys "de fábrica"
+  // queda vieja apenas WhatsApp actualiza su web — y conectar con una
+  // versión vieja es la causa más común de que el teléfono diga "error de
+  // conexión" justo después de escanear el QR. Por eso se pide la versión
+  // más nueva antes de conectar; si no se puede (sin internet un instante,
+  // GitHub caído, etc.) se sigue con la versión que trae la librería.
+  async function getVersion() {
+    try {
+      const { version, isLatest } = await fetchLatestBaileysVersion();
+      console.log('[wsp] Usando versión de WhatsApp Web', version.join('.'), '— es la última:', isLatest);
+      return version;
+    } catch (err) {
+      console.warn('[wsp] no se pudo chequear la última versión de WhatsApp Web, sigo con la por defecto:', err.message);
+      return undefined;
+    }
+  }
+
   async function connect() {
+    const version = await getVersion();
     sock = makeWASocket({
+      ...(version ? { version } : {}),
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, quietLogger()),
