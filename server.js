@@ -876,33 +876,53 @@ async function start() {
     next();
   }
 
-  // Página simple (solo para usuarios logueados) para vincular el WhatsApp:
-  // muestra el código QR mientras no está conectado, y se actualiza sola.
-  app.get('/api/whatsapp/qr', requireAuth, async (req, res) => {
+  // El QR de WhatsApp vence cada 20-30 segundos. Este endpoint liviano (sin
+  // recargar la página) lo devuelve siempre actualizado, para que el frontend
+  // lo pueda pedir cada pocos segundos y mostrar siempre uno vigente.
+  app.get('/api/whatsapp/qr-data', requireAuth, async (req, res) => {
     const status = wsp.getStatus();
-    if (status.connected) {
-      return res.send(
-        '<html><body style="font-family:sans-serif;text-align:center;margin-top:3rem"><h2>WhatsApp ya está conectado ✅</h2></body></html>'
-      );
+    const dataUrl = status.connected ? null : await wsp.getQrDataUrl();
+    res.json({ connected: status.connected, qr: dataUrl });
+  });
+
+  // Página simple (solo para usuarios logueados) para vincular el WhatsApp:
+  // muestra el código QR mientras no está conectado, actualizándolo solo con
+  // JavaScript cada 3 segundos (sin recargar la página entera) para que
+  // siempre se vea un código vigente.
+  app.get('/api/whatsapp/qr', requireAuth, (req, res) => {
+    res.send(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Vincular WhatsApp</title></head>
+<body style="font-family:sans-serif;text-align:center;margin-top:3rem">
+  <div id="box"><p>Cargando…</p></div>
+  <script>
+    async function tick() {
+      try {
+        const r = await fetch('/api/whatsapp/qr-data');
+        const data = await r.json();
+        const box = document.getElementById('box');
+        if (data.connected) {
+          box.innerHTML = '<h2>WhatsApp ya está conectado ✅</h2>';
+          return; // ya no hace falta seguir pidiendo
+        }
+        if (!data.qr) {
+          box.innerHTML = '<h2>Generando código QR…</h2><p>Esperá unos segundos.</p>';
+        } else {
+          box.innerHTML =
+            '<h2>Escaneá este código con WhatsApp</h2>' +
+            '<p>En tu teléfono: WhatsApp → Configuración → Dispositivos vinculados → Vincular un dispositivo</p>' +
+            '<img src="' + data.qr + '" style="width:320px;height:320px" />' +
+            '<p style="color:#888">Se actualiza solo — dejá esta pestaña abierta mientras escaneás.</p>';
+        }
+      } catch (err) {
+        // si falla un pedido, no pasa nada: se reintenta solo en el próximo tick
+      }
+      setTimeout(tick, 3000);
     }
-    const dataUrl = await wsp.getQrDataUrl();
-    if (!dataUrl) {
-      return res.send(
-        '<html><head><meta http-equiv="refresh" content="3"></head>' +
-          '<body style="font-family:sans-serif;text-align:center;margin-top:3rem">' +
-          '<h2>Generando código QR…</h2><p>Esperá unos segundos, esta página se recarga sola.</p>' +
-          '</body></html>'
-      );
-    }
-    res.send(
-      '<html><head><meta http-equiv="refresh" content="20"></head>' +
-        '<body style="font-family:sans-serif;text-align:center;margin-top:3rem">' +
-        '<h2>Escaneá este código con WhatsApp</h2>' +
-        '<p>En tu teléfono: WhatsApp → Configuración → Dispositivos vinculados → Vincular un dispositivo</p>' +
-        `<img src="${dataUrl}" style="width:320px;height:320px" />` +
-        '<p style="color:#888">Esta página se actualiza sola cada 20 segundos.</p>' +
-        '</body></html>'
-    );
+    tick();
+  </script>
+</body>
+</html>`);
   });
 
   async function currentHousehold(userId) {
