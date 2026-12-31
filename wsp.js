@@ -256,6 +256,19 @@ async function start(onIncomingMessage) {
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      console.log(
+        '[wsp] messages.upsert — type:',
+        type,
+        '— cantidad:',
+        messages.length,
+        '—',
+        messages.map((m) => ({
+          id: m.key && m.key.id,
+          fromMe: m.key && m.key.fromMe,
+          remoteJid: m.key && m.key.remoteJid,
+          tieneMensaje: !!m.message,
+        }))
+      );
       if (type !== 'notify') return;
       for (const waMessage of messages) {
         try {
